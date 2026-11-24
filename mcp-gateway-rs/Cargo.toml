@@ -42,7 +42,7 @@ sha2 = "0.10"
 rand = "0.8"
 # Auth
 bcrypt = "0.16"
-jsonwebtoken = "9"
+jsonwebtoken = "10"
 # Valkey (Redis-compatible) client
 redis = { version = "0.27", features = ["tokio-comp", "aio"] }
 # HTTP client (JWKS fetch)

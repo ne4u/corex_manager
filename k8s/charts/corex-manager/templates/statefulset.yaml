@@ -209,7 +209,7 @@ spec:
         {{- if .Values.diskCache.enabled }}
         # ── Varnish (disk cache) ─────────────────────────────────────
         - name: varnish
-          image: varnish:7.6-alpine
+          image: varnish:9.1
           command:
             - sh
             - -c

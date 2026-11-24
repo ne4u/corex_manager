@@ -8,7 +8,7 @@ WORKDIR /app
 # apk would pull in a second system Python. cron is unused — renewals are
 # driven by the app's task loop, and busybox crond is built in if ever needed.
 # tzdata is required for zoneinfo.available_timezones() (Alpine ships none).
-ARG ACME_SH_VERSION=3.1.4
+ARG ACME_SH_VERSION=3.1.7
 RUN apk add --no-cache \
     curl \
     netcat-openbsd \

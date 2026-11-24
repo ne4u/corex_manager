@@ -429,10 +429,8 @@ async fn verify_jwt(
     let kid = header.kid;
 
     // Decode without verification to extract sub/iss/aud.
-    let mut unverified = Validation::new(jsonwebtoken::Algorithm::RS256);
-    unverified.insecure_disable_signature_validation();
-    unverified.validate_exp = false;
-    let unverified_payload = jsonwebtoken::decode::<serde_json::Value>(token, &DecodingKey::from_secret(&[]), &unverified).ok()?;
+    let unverified_payload =
+        jsonwebtoken::dangerous::insecure_decode::<serde_json::Value>(token).ok()?;
     let payload_value = unverified_payload.claims;
     let sub = payload_value.get("sub").and_then(|v| v.as_str()).unwrap_or("");
     let iss = payload_value.get("iss").and_then(|v| v.as_str()).unwrap_or("");

@@ -30,7 +30,7 @@ image:
     pullPolicy: IfNotPresent
   vector:
     repository: timberio/vector
-    tag: 0.58.0-alpine
+    tag: 0.62.0-alpine
     pullPolicy: IfNotPresent
 
 # -- The sidecar Pod (api + haproxy + coraza + varnish)
@@ -210,7 +210,7 @@ valkey:
 # -- CAPTCHA service (Cap)
 cap:
   enabled: true
-  image: tiago2/cap:latest
+  image: tiago2/cap:4.0.18
   adminKey: ""
   resources:
     requests:

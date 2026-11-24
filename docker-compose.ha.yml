@@ -109,7 +109,7 @@ services:
   # coraza-spoa2 — second Coraza SPOA instance
   # -------------------------------------------------------------------------
   coraza-spoa2:
-    image: ghcr.io/corazawaf/coraza-spoa:0.7.2
+    image: ghcr.io/corazawaf/coraza-spoa:0.9.1
     command: ["/coraza-spoa", "--config", "/app/data/coraza-spoa.yaml"]
     user: "0:0"
     depends_on:
