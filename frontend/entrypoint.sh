@@ -21,4 +21,16 @@ if [ ! -f "$CERT_FILE" ] || [ ! -f "$KEY_FILE" ]; then
     chmod 600 "$KEY_FILE"
 fi
 
+# Point nginx at this container's resolver: 127.0.0.11 on Docker/Swarm,
+# the kube-dns ClusterIP on Kubernetes. The api upstream is a variable
+# proxy_pass so nginx re-resolves it — without this, nginx caches the
+# container IP it resolved at startup and 502s forever after the api
+# container is recreated with a new IP.
+NGINX_CONF=/etc/nginx/conf.d/default.conf
+RESOLVER=$(awk '/^nameserver/{print $2}' /etc/resolv.conf | tr '\n' ' ' | sed 's/ *$//')
+if [ -n "$RESOLVER" ] && [ -f "$NGINX_CONF" ]; then
+    sed -i "s/^    resolver .*/    resolver $RESOLVER valid=5s ipv6=off;/" "$NGINX_CONF"
+    echo "nginx resolver set to: $RESOLVER"
+fi
+
 exec "$@"
