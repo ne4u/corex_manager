@@ -48,6 +48,9 @@ class _NullRuntime(RuntimeBackend):
     def restart_coraza(self) -> bool:
         return False
 
+    def reopen_coraza_log(self) -> bool:
+        return False
+
     def restart_vector(self) -> bool:
         return False
 

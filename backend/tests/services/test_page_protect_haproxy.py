@@ -248,6 +248,9 @@ def test_generate_global_section_managed_vector_log(db):
     assert "ring vector_tcp" in full
     assert "server vector vector:601" in full
     assert "init-addr none" in full
+    # Ring must be bigger than the 64 KiB max log line, or large lines
+    # (CSP report + asset beacon) never reach Vector.
+    assert "size 33554432" in full
 
     # Delete the sink — source auto-disables, ring section disappears
     db.delete(sink)

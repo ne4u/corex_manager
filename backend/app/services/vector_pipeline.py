@@ -694,11 +694,13 @@ def _source_blocks(sources: dict[str, bool]) -> str:
     if sources.get("waf"):
         parts.append(
             "# WAF (Coraza SPOA) logs via file tailing — one JSON event per line.\n"
-            "# The WAF metrics sampler prunes this file in-place (ftruncate), so\n"
-            "# the inode is preserved and checksum fingerprinting stays valid.\n"
+            "# The WAF metrics sampler rotates this file by rename to\n"
+            "# coraza-spoa.log.1 (never rewrites a file in place), so checksum\n"
+            "# fingerprinting follows the renamed content and the tail survives\n"
+            "# across rotations.\n"
             "[sources.waf_file]\n"
             'type = "file"\n'
-            'include = ["/app/data/coraza-spoa.log"]\n'
+            'include = ["/app/data/coraza-spoa.log", "/app/data/coraza-spoa.log.1"]\n'
             'read_from = "beginning"\n'
             'fingerprint.strategy = "checksum"\n'
             "fingerprint.lines = 1\n"
@@ -897,6 +899,20 @@ def _render_sink_block(
 
     else:
         raise ValueError(f"unsupported sink type: {sink_type}")
+
+    # Disk buffer on every sink — Vector's default is a small memory buffer
+    # that applies backpressure to the source as soon as the downstream is
+    # slow (e.g. an OpenSearch blip fills the HAProxy log ring and forces
+    # dropped lines). A disk buffer + when_full=block lets Vector wait out
+    # the blip instead. Buffers live under data_dir (/vector-data volume).
+    buffer_type = str(_opt(options, f"buffer_type_{source}", "buffer_type", default="disk")).lower()
+    buf = [f"[sinks.{block}.buffer]", f"type = {_toml_str(buffer_type)}"]
+    if buffer_type == "disk":
+        _emit(buf, "max_size", _opt(options, f"buffer_max_size_{source}", "buffer_max_size", default=5368709120))
+    else:
+        _emit(buf, "max_events", _opt(options, f"buffer_max_events_{source}", "buffer_max_events", default=500))
+    _emit(buf, "when_full", _opt(options, f"buffer_when_full_{source}", "buffer_when_full", default="block"))
+    sub.append("\n".join(buf))
 
     out = "\n".join(lines) + "\n"
     if sub:

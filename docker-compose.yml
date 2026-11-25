@@ -107,6 +107,15 @@ services:
     sysctls:
       - net.core.somaxconn=65535
       - net.ipv4.tcp_max_syn_backlog=65535
+    # Cap the docker-json-file copy of HAProxy's stdout logs. The log stdout
+    # line is a separate copy from the ring — without rotation the json log
+    # grows unboundedly and can fill the disk (which previously caused the
+    # daemon to truncate it in place, losing history).
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "3"
 
   coraza-spoa-init:
     container_name: coraza-spoa-init

@@ -104,6 +104,13 @@ services:
     sysctls:
       - net.core.somaxconn=65535
       - net.ipv4.tcp_max_syn_backlog=65535
+    # Cap the docker-json-file copy of HAProxy's stdout logs (same rotation
+    # as the primary corex service in docker-compose.yml).
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "3"
 
   # -------------------------------------------------------------------------
   # coraza-spoa2 — second Coraza SPOA instance

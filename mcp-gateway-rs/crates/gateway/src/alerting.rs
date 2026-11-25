@@ -81,6 +81,15 @@ impl Alerter {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(50),
         );
+        // Any dropped event is data loss — the event never reaches the
+        // NDJSON log file — so the default threshold is 1 (first drop).
+        thresholds.insert(
+            "events_dropped".into(),
+            std::env::var("MCP_ALERT_EVENTS_DROPPED_THRESHOLD")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1),
+        );
         Self {
             inner: Arc::new(Mutex::new(AlertInner {
                 thresholds,
@@ -219,5 +228,18 @@ mod tests {
         alerter.record_event("unknown_type");
         // No crash, no counter.
         assert!(alerter.inner.lock().counters.is_empty());
+    }
+
+    #[test]
+    fn events_dropped_threshold_registered() {
+        // Any dropped event is data loss — the default threshold is 1, so a
+        // single record_event crosses it.
+        let alerter = Alerter::new();
+        alerter.record_event("events_dropped");
+        let snap = alerter.snapshot();
+        let entry = snap.iter().find(|a| a.event_type == "events_dropped").unwrap();
+        assert_eq!(entry.threshold, 1);
+        assert_eq!(entry.recent_count, 1);
+        assert!(entry.last_alert_ts.is_some());
     }
 }

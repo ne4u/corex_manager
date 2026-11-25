@@ -67,6 +67,7 @@ async fn main() {
     let sessions = SessionStore::new(valkey.clone());
     let rate_limiter = RateLimiter::new(valkey, RateLimitConfig::default());
     let metrics_registry = metrics::Metrics::new();
+    let alerter = alerting::Alerter::new();
 
     let state = GatewayState {
         config: config_arc,
@@ -85,8 +86,9 @@ async fn main() {
             let (hits, misses) = metrics_registry.auth_cache_counters();
             AuthCache::with_counters(hits, misses)
         },
-        events: events::EventLogger::with_drop_counter(metrics_registry.events_dropped_counter()),
-        alerter: alerting::Alerter::new(),
+        events: events::EventLogger::with_drop_counter(metrics_registry.events_dropped_counter())
+            .with_alerter(alerter.clone()),
+        alerter,
         metrics: metrics_registry,
     };
 

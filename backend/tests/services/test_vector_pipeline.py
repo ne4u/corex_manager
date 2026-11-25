@@ -133,6 +133,8 @@ def test_waf_and_mcp_sources(db):
     toml_text, _ = vp.generate_vector_toml(db)
     assert "[sources.waf_file]" in toml_text
     assert "coraza-spoa.log" in toml_text
+    # The rotated .1 file is tailed too (rename rotation keeps the tail live)
+    assert '"/app/data/coraza-spoa.log.1"' in toml_text
     assert "[sources.mcp_file]" in toml_text
     assert "events.ndjson" in toml_text
     assert "[transforms.waf_parse_json]" in toml_text
@@ -210,6 +212,32 @@ def test_all_sink_types_render(db):
     assert 'bulk.index = "corex-log-%Y.%m.%d"' in toml_text  # es default index
     assert 'endpoint_target = "event"' in toml_text
     assert '"X-A" = "b"' in toml_text  # http headers table
+    # Every sink gets a disk buffer with when_full=block
+    for i in range(len(fixtures)):
+        assert f"[sinks.s{i}_corex.buffer]" in toml_text
+    assert 'type = "disk"' in toml_text
+    assert 'when_full = "block"' in toml_text
+
+
+def test_sink_buffer_overrides(db):
+    """Per-sink buffer options override the disk-buffer defaults."""
+    _make_sink(db, name="es", type="elasticsearch", source="waf", options={
+        "endpoints": "https://es:9200",
+        "buffer_max_size": 1048576,
+        "buffer_when_full_waf": "drop_newest",
+    })
+    _make_sink(db, name="dd", type="datadog_logs", source="corex", options={
+        "api_key": "ddkey",
+        "buffer_type": "memory",
+        "buffer_max_events": 1000,
+    })
+    toml_text, _ = vp.generate_vector_toml(db)
+    assert "[sinks.es_waf.buffer]" in toml_text
+    assert "max_size = 1048576" in toml_text
+    assert 'when_full = "drop_newest"' in toml_text
+    assert "[sinks.dd_corex.buffer]" in toml_text
+    assert 'type = "memory"' in toml_text
+    assert "max_events = 1000" in toml_text
 
 
 def test_elasticsearch_per_source_index(db):

@@ -1,4 +1,5 @@
 import json
+import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -185,7 +186,7 @@ def test_sample_waf_metrics_offset_and_truncate(db, temp_coraza_paths, monkeypat
     with open(log_path, "w") as f:
         f.write(line1 + "\n")
 
-    # Simulate a previous full read
+    # Simulate a previous full read (legacy bare-int offset format)
     with open(offset_path, "w") as f:
         f.write(str(len(line1) + 1))
 
@@ -198,7 +199,97 @@ def test_sample_waf_metrics_offset_and_truncate(db, temp_coraza_paths, monkeypat
 
     waf_metrics.sample_waf_metrics()
     assert db.query(WafMetric).count() == 0
-    assert Path(offset_path).read_text() == "0"
+    state = json.loads(Path(offset_path).read_text())
+    assert state["live"] == 0
+    assert state["rotated"] == 0
+
+
+def test_sample_waf_metrics_drains_rotated_then_live(db, temp_coraza_paths, monkeypatch):
+    """After a rename rotation, the sampler drains .1 first, then the live file."""
+    log_path = temp_coraza_paths["log"]
+    rotated_path = log_path + ".1"
+
+    def waf_line(uri):
+        return json.dumps(
+            {"action": "deny", "rule_id": "1", "severity": "CRITICAL", "msg": "XSS", "client": "1.2.3.4", "uri": uri}
+        )
+
+    rotated_lines = [waf_line("/r1"), waf_line("/r2")]
+    with open(rotated_path, "w") as f:
+        f.write("\n".join(rotated_lines) + "\n")
+    with open(log_path, "w") as f:
+        f.write(waf_line("/live") + "\n")
+
+    # The first rotated line was already sampled before the rename
+    waf_metrics._write_offsets({"live": 0, "rotated": len(rotated_lines[0]) + 1})
+
+    monkeypatch.setattr(waf_metrics, "_geo_country", lambda ip, reader: "US")
+    monkeypatch.setattr(waf_metrics.settings, "GEOIP_DB_PATH", "/nonexistent.mmdb")
+
+    waf_metrics.sample_waf_metrics()
+
+    metrics = db.query(WafMetric).order_by(WafMetric.id).all()
+    assert [m.uri for m in metrics] == ["/r2", "/live"]
+    state = waf_metrics._read_offsets()
+    assert state["rotated"] == sum(len(l) + 1 for l in rotated_lines)
+    assert state["live"] == os.path.getsize(log_path)
+
+
+def test_prune_waf_log_file_rotates_by_rename(db, temp_coraza_paths, monkeypatch):
+    """prune_waf_log_file renames the live file to .1 and carries the offset."""
+    monkeypatch.setattr(waf_metrics.settings, "WAF_LOG_RETENTION_LINES", 3)
+    log_path = temp_coraza_paths["log"]
+
+    signals = []
+    monkeypatch.setattr(waf_metrics, "_signal_coraza_reopen", lambda: signals.append(True) or True)
+
+    with open(log_path, "w") as f:
+        for i in range(5):
+            f.write(f"line {i}\n")
+
+    waf_metrics._write_offsets({"live": 999, "rotated": 0})
+
+    moved = waf_metrics.prune_waf_log_file()
+    assert moved == 5
+    assert signals == [True]  # coraza was told to reopen the log
+
+    # The live file was renamed away; .1 holds every rotated line.
+    assert not Path(log_path).exists()
+    assert Path(log_path + ".1").read_text() == "".join(f"line {i}\n" for i in range(5))
+
+    # The unsampled tail offset moved to the rotated file.
+    state = waf_metrics._read_offsets()
+    assert state["live"] == 0
+    assert state["rotated"] == 999
+    assert state["rotated_ino"] == os.stat(log_path + ".1").st_ino
+
+
+def test_prune_waf_log_file_warns_when_reopen_fails(db, temp_coraza_paths, monkeypatch):
+    """A failed SIGHUP still rotates — coraza keeps appending to .1."""
+    monkeypatch.setattr(waf_metrics.settings, "WAF_LOG_RETENTION_LINES", 1)
+    log_path = temp_coraza_paths["log"]
+    monkeypatch.setattr(waf_metrics, "_signal_coraza_reopen", lambda: False)
+
+    with open(log_path, "w") as f:
+        f.write("a\nb\n")
+
+    assert waf_metrics.prune_waf_log_file() == 2
+    assert Path(log_path + ".1").exists()
+
+
+def test_prune_waf_log_file_retries_reopen_when_live_missing(db, temp_coraza_paths, monkeypatch):
+    """If the live file is gone and .1 is over the limit, retry the reopen signal."""
+    monkeypatch.setattr(waf_metrics.settings, "WAF_LOG_RETENTION_LINES", 1)
+    log_path = temp_coraza_paths["log"]
+
+    calls = []
+    monkeypatch.setattr(waf_metrics, "_signal_coraza_reopen", lambda: calls.append(True) or True)
+
+    with open(log_path + ".1", "w") as f:
+        f.write("a\nb\nc\n")
+
+    assert waf_metrics.prune_waf_log_file() == 0
+    assert calls == [True]
 
 
 def test_get_waf_metrics_breakdowns(db):
@@ -292,32 +383,6 @@ def test_prune_waf_metrics(db, monkeypatch):
     deleted = waf_metrics.prune_waf_metrics(db)
     assert deleted == 1
     assert db.query(WafMetric).count() == 1
-
-
-def test_prune_waf_log_file(temp_coraza_paths, monkeypatch):
-    """prune_waf_log_file keeps only the last N lines and resets the offset."""
-    monkeypatch.setattr(waf_metrics.settings, "WAF_LOG_RETENTION_LINES", 3)
-    log_path = temp_coraza_paths["log"]
-
-    # Write 5 lines to the log file.
-    with open(log_path, "w") as f:
-        for i in range(5):
-            f.write(f"line {i}\n")
-
-    # Set a non-zero offset to verify it gets reset.
-    waf_metrics._write_offset(999)
-
-    removed = waf_metrics.prune_waf_log_file()
-    assert removed == 2
-
-    with open(log_path) as f:
-        remaining = f.readlines()
-    assert len(remaining) == 3
-    assert remaining[0].strip() == "line 2"
-    assert remaining[-1].strip() == "line 4"
-
-    # Offset should be reset to 0 after pruning.
-    assert waf_metrics._read_offset() == 0
 
 
 def test_prune_waf_log_file_noop_when_under_limit(temp_coraza_paths, monkeypatch):

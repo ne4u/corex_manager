@@ -4782,7 +4782,7 @@ def generate_config(
         config += (
             f"ring vector_tcp\n"
             f"    format rfc5424\n"
-            f"    size 32764\n"
+            f"    size {settings.HAPROXY_LOG_RING_SIZE}\n"
             f"    timeout connect 5s\n"
             f"    timeout server 10s\n"
             f"    server vector {target} log-proto octet-count init-addr none\n\n"

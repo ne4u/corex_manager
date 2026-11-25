@@ -20,6 +20,8 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
+use crate::alerting::Alerter;
+
 const DEFAULT_MAX_BYTES: u64 = 100 * 1024 * 1024; // 100 MB per file
 const DEFAULT_QUEUE_SIZE: usize = 10_000;
 
@@ -62,6 +64,7 @@ pub struct EventLogger {
     tx: mpsc::SyncSender<String>,
     dropped: Arc<AtomicU64>,
     log_payloads: bool,
+    alerter: Option<Alerter>,
 }
 
 struct WriterConfig {
@@ -104,7 +107,15 @@ impl EventLogger {
             tx,
             dropped,
             log_payloads,
+            alerter: None,
         }
+    }
+
+    /// Attach an alerter so dropped events (full channel) fire an
+    /// "events_dropped" alert in addition to bumping the drop counter.
+    pub fn with_alerter(mut self, alerter: Alerter) -> Self {
+        self.alerter = Some(alerter);
+        self
     }
 
     /// Generate a unique request ID (16 hex chars).
@@ -130,6 +141,9 @@ impl EventLogger {
         };
         if self.tx.try_send(line).is_err() {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            if let Some(alerter) = &self.alerter {
+                alerter.record_event("events_dropped");
+            }
         }
     }
 }
@@ -294,6 +308,34 @@ mod tests {
         // Not every event can land in a size-1 queue; drops are required but
         // the exact count depends on writer timing.
         assert!(dropped.load(Ordering::Relaxed) > 0 || std::fs::metadata(&path).is_ok());
+        drop(logger);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dropped_events_record_alert() {
+        let dir = std::env::temp_dir().join(format!("mcp-events-alert-{}", std::process::id()));
+        let path = dir.join("events.ndjson");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::env::set_var("MCP_EVENTS_LOG_PATH", &path);
+        std::env::set_var("MCP_EVENTS_QUEUE_SIZE", "1");
+
+        let dropped = Arc::new(AtomicU64::new(0));
+        let alerter = crate::alerting::Alerter::new();
+        let logger =
+            EventLogger::with_drop_counter(dropped.clone()).with_alerter(alerter.clone());
+        for _ in 0..1000 {
+            logger.log(sample_event());
+        }
+        let drop_count = dropped.load(Ordering::Relaxed);
+        if drop_count > 0 {
+            let snap = alerter.snapshot();
+            let entry = snap
+                .iter()
+                .find(|a| a.event_type == "events_dropped")
+                .expect("events_dropped alert type must exist");
+            assert_eq!(entry.recent_count as u64, drop_count);
+        }
         drop(logger);
         let _ = std::fs::remove_dir_all(&dir);
     }

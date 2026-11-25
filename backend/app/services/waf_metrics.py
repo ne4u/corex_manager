@@ -15,6 +15,7 @@ from ..core.config import get_settings
 from ..core.database import SessionLocal
 from ..core.valkey_client import cache
 from ..models.models import WafMetric
+from . import tail_state
 
 logger = logging.getLogger(__name__)
 
@@ -219,41 +220,89 @@ def _offset_path() -> str:
     return os.path.join(base, ".waf_metrics_offset")
 
 
-def _read_offset() -> int:
-    try:
-        with open(_offset_path()) as f:
-            return int(f.read().strip() or "0")
-    except Exception:
-        return 0
+def _rotated_path() -> str:
+    return settings.CORAZA_SPOA_LOG_PATH + ".1"
 
 
-def _write_offset(offset: int) -> None:
+def _read_offsets() -> dict:
+    return tail_state.read_offsets(_offset_path())
+
+
+def _write_offsets(state: dict) -> None:
+    tail_state.write_offsets(_offset_path(), state)
+
+
+def _signal_coraza_reopen() -> bool:
+    """Ask coraza-spoa to reopen its log file (SIGHUP → config reload).
+
+    On failure coraza keeps appending to the renamed file — not fatal, since
+    Vector and this sampler both read coraza-spoa.log.1 — but a fresh live
+    file is needed for the next rotation.
+    """
     try:
-        with open(_offset_path(), "w") as f:
-            f.write(str(offset))
-    except Exception:
-        pass
+        from .runtime import get_runtime
+
+        return bool(get_runtime().reopen_coraza_log())
+    except Exception as exc:
+        logger.warning("coraza-spoa log reopen signal failed: %s", exc)
+        return False
+
+
+def _ingest_file(path: str, offset: int, db: Session, reader: geoip2.database.Reader | None) -> int:
+    """Ingest new lines from ``path`` starting at ``offset``; returns new offset."""
+    new_records = 0
+    current_size = os.path.getsize(path)
+    if current_size < offset:
+        # File was replaced/truncated under us — start over. The missed tail
+        # is only lost to the DB (Vector still tails the file itself).
+        logger.warning("WAF log %s shrank below sampler offset %d; resuming at 0", path, offset)
+        offset = 0
+    with open(path, encoding="utf-8", errors="replace") as f:
+        f.seek(offset)
+        for line in f:
+            parsed = _parse_line(line)
+            if not parsed:
+                continue
+            # Skip log lines that don't represent an actual WAF decision.
+            # These are typically health-checks, startup noise, or plain
+            # audit messages that the parser could not classify.
+            if not parsed.get("action") or parsed["action"] == "unknown":
+                continue
+            parsed["country"] = _geo_country(parsed.get("client"), reader)
+            metric = WafMetric(
+                captured_at=datetime.now(UTC).replace(tzinfo=None),
+                action=parsed["action"],
+                rule_id=parsed.get("rule_id"),
+                severity=parsed.get("severity"),
+                msg=parsed.get("msg"),
+                client=parsed.get("client"),
+                country=parsed.get("country"),
+                uri=parsed.get("uri"),
+            )
+            db.add(metric)
+            new_records += 1
+        new_offset = f.tell()
+    if new_records:
+        logger.info("Stored %d WAF events from %s", new_records, path)
+    return new_offset
 
 
 def sample_waf_metrics() -> None:
     if not settings.CORAZA_SPOA_ENABLED:
         return
 
-    path = settings.CORAZA_SPOA_LOG_PATH
-    if not os.path.exists(path):
+    live = settings.CORAZA_SPOA_LOG_PATH
+    rotated = _rotated_path()
+    if not os.path.exists(live) and not os.path.exists(rotated):
         return
 
     db = None
     reader: geoip2.database.Reader | None = None
+    state: dict | None = None
     try:
-        last_offset = _read_offset()
-        current_size = os.path.getsize(path)
-        if current_size < last_offset:
-            # File was truncated/rotated
-            last_offset = 0
+        state = tail_state.reconcile(_read_offsets(), live, rotated)
 
         db = SessionLocal()
-        new_records = 0
         geo_path = os.path.abspath(settings.GEOIP_DB_PATH)
         if os.path.exists(geo_path):
             try:
@@ -261,32 +310,14 @@ def sample_waf_metrics() -> None:
             except Exception:
                 pass
 
-        with open(path, encoding="utf-8", errors="replace") as f:
-            f.seek(last_offset)
-            for line in f:
-                parsed = _parse_line(line)
-                if not parsed:
-                    continue
-                # Skip log lines that don't represent an actual WAF decision.
-                # These are typically health-checks, startup noise, or plain
-                # audit messages that the parser could not classify.
-                if not parsed.get("action") or parsed["action"] == "unknown":
-                    continue
-                parsed["country"] = _geo_country(parsed.get("client"), reader)
-                metric = WafMetric(
-                    captured_at=datetime.now(UTC).replace(tzinfo=None),
-                    action=parsed["action"],
-                    rule_id=parsed.get("rule_id"),
-                    severity=parsed.get("severity"),
-                    msg=parsed.get("msg"),
-                    client=parsed.get("client"),
-                    country=parsed.get("country"),
-                    uri=parsed.get("uri"),
-                )
-                db.add(metric)
-                new_records += 1
-            db.commit()
-            logger.info("Stored %d WAF events from %s", new_records, path)
+        # Drain the rotated file first — it holds the lines that had not yet
+        # been sampled when the live file was renamed away — then the live file.
+        for path, key in ((rotated, "rotated"), (live, "live")):
+            if not os.path.exists(path):
+                state[key] = 0
+                continue
+            state[key] = _ingest_file(path, int(state.get(key, 0)), db, reader)
+        db.commit()
     except Exception as exc:
         logger.exception("Failed to sample WAF metrics: %s", exc)
     finally:
@@ -295,7 +326,8 @@ def sample_waf_metrics() -> None:
                 reader.close()
             except Exception:
                 pass
-        _write_offset(current_size if "current_size" in locals() else 0)
+        if state is not None:
+            _write_offsets(state)
         if db:
             try:
                 db.close()
@@ -310,13 +342,26 @@ def prune_waf_metrics(db: Session) -> int:
     return result
 
 
-def prune_waf_log_file(max_lines: int | None = None) -> int:
-    """Truncate the raw coraza-spoa.log file to the last ``max_lines`` lines.
+def _count_lines(path: str) -> int:
+    """Count newline-terminated lines without materializing the file."""
+    count = 0
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            count += chunk.count(b"\n")
+    return count
 
-    Returns the number of lines removed (0 if the file was already within the
-    limit or didn't exist). After truncation the sampler offset is reset to 0
-    so the next ``sample_waf_metrics`` run starts fresh from the beginning of
-    the trimmed file.
+
+def prune_waf_log_file(max_lines: int | None = None) -> int:
+    """Rotate the raw coraza-spoa.log to coraza-spoa.log.1 by rename.
+
+    Never rewrites a file Vector is tailing: renaming preserves inode +
+    content, so Vector's checksum fingerprint follows the file to its new
+    name and the tail survives across rotations. coraza-spoa is then sent
+    SIGHUP — its config reload re-creates the application loggers and
+    re-opens ``log_file`` by name, producing a fresh live file.
+
+    Returns the number of lines moved to the rotated file (0 if the live
+    file was within the limit or didn't exist).
     """
     if max_lines is None:
         max_lines = settings.WAF_LOG_RETENTION_LINES
@@ -324,36 +369,47 @@ def prune_waf_log_file(max_lines: int | None = None) -> int:
         return 0
 
     path = settings.CORAZA_SPOA_LOG_PATH
+    rotated = _rotated_path()
+
     if not os.path.exists(path):
+        # Live file missing but the rotated file is over the limit — coraza
+        # is still appending to .1 (a previous reopen signal never landed).
+        # Retry the signal so a fresh live file gets created.
+        if os.path.exists(rotated) and _count_lines(rotated) > max_lines:
+            _signal_coraza_reopen()
         return 0
 
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()
-        if len(lines) <= max_lines:
+        line_count = _count_lines(path)
+        if line_count <= max_lines:
             return 0
 
-        kept = lines[-max_lines:]
-        removed = len(lines) - len(kept)
+        state = _read_offsets()
+        # The not-yet-sampled tail (live offset .. EOF) moves to the rotated
+        # file — carry the offset over so sample_waf_metrics drains it from
+        # .1 instead of losing it.
+        os.rename(path, rotated)
+        _write_offsets(
+            {
+                "live": 0,
+                "live_ino": 0,
+                "rotated": int(state.get("live", 0)),
+                "rotated_ino": os.stat(rotated).st_ino,
+            }
+        )
 
-        # In-place truncation (NOT os.replace): preserves the inode so
-        # external file-tailing agents (e.g. Vector) can track the file
-        # across prune cycles without seeing a "new" file and re-reading
-        # kept lines as duplicates.
-        with open(path, "r+", encoding="utf-8") as f:
-            f.seek(0)
-            f.writelines(kept)
-            f.truncate()
-            f.flush()
-            os.fsync(f.fileno())
+        if not _signal_coraza_reopen():
+            logger.warning(
+                "Could not signal coraza-spoa to reopen %s; it will keep "
+                "appending to %s (Vector + the sampler still read it)",
+                path,
+                rotated,
+            )
 
-        # Reset the sampler offset so the next sample run reads from the start
-        # of the truncated file instead of seeking past the (now smaller) file.
-        _write_offset(0)
-        logger.info("Pruned %d lines from %s (kept %d)", removed, path, len(kept))
-        return removed
+        logger.info("Rotated %s to %s (%d lines)", path, rotated, line_count)
+        return line_count
     except Exception as exc:
-        logger.exception("Failed to prune WAF log file: %s", exc)
+        logger.exception("Failed to rotate WAF log file: %s", exc)
         return 0
 
 
@@ -373,8 +429,8 @@ def _waf_sampler_loop() -> None:
                     db.close()
                 except Exception:
                     pass
-            # Prune the raw log file after sampling so we don't drop lines
-            # the sampler hasn't ingested yet.
+            # Rotate the raw log file after sampling so the unsampled tail
+            # carried into .1 is as small as possible.
             try:
                 prune_waf_log_file()
             except Exception:

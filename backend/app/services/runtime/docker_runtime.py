@@ -135,6 +135,25 @@ class DockerRuntime(RuntimeBackend):
             logger.error("Failed to restart coraza-spoa: %s", exc)
             return False
 
+    def reopen_coraza_log(self) -> bool:
+        """Send SIGHUP to the coraza-spoa container so it reopens its log file."""
+        if docker is None:
+            return False
+        try:
+            client = docker.from_env()
+            container = self._find_coraza_container(client)
+            if not container:
+                logger.warning("coraza-spoa container not found")
+                return False
+            # coraza-spoa is PID 1; its SIGHUP handler reloads config which
+            # re-creates the application loggers (re-opening log_file).
+            container.kill(signal="SIGHUP")
+            logger.info("Sent SIGHUP to coraza-spoa container: %s", container.name)
+            return True
+        except Exception as exc:
+            logger.error("Failed to signal coraza-spoa: %s", exc)
+            return False
+
     @staticmethod
     def _find_coraza_container(client):
         """Locate the coraza-spoa container by compose service label or name."""

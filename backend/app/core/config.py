@@ -391,6 +391,7 @@ class Settings(BaseSettings):
     HAPROXY_LOG_DEFAULT_STDOUT: bool = True  # emit log stdout format raw daemon in the global section
     HAPROXY_LOG_VIEWER_ENABLED: bool = True  # enable the /logs/recent Docker SDK log tailing endpoint
     HAPROXY_LOG_MAX_LEN: int = 65535  # max HAProxy log line length (HAProxy default 1024 truncates CSP report bodies)
+    HAPROXY_LOG_RING_SIZE: int = 32 * 1024 * 1024  # `ring vector_tcp` buffer size — must exceed HAPROXY_LOG_MAX_LEN or large log lines never reach Vector
     HAPROXY_CONTAINER_NAME: str = "corex"  # container name for Docker SDK log retrieval
 
     # Vector log pipeline (managed vector.dev sidecar/service)

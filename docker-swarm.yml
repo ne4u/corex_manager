@@ -149,6 +149,13 @@ services:
       nofile:
         soft: 262144
         hard: 262144
+    # Cap the docker-json-file copy of HAProxy's stdout logs (same rotation
+    # as docker-compose.yml) so the stdout copy can't fill the disk.
+    logging:
+      driver: json-file
+      options:
+        max-size: "100m"
+        max-file: "3"
     deploy:
       replicas: ${SWARM_HAPROXY_REPLICAS:-1}
       endpoint_mode: dnsrr

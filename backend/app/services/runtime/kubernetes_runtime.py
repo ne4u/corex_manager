@@ -275,6 +275,29 @@ class KubernetesRuntime(RuntimeBackend):
             logger.error("Failed to delete pod for coraza restart: %s", exc)
             return False
 
+    def reopen_coraza_log(self) -> bool:
+        """Send SIGHUP to PID 1 in the coraza-spoa container so it reopens its log file.
+
+        Unlike restart_coraza there is no pod-deletion fallback — a failed
+        reopen just means coraza keeps appending to the rotated file, which
+        Vector and the WAF sampler both still read.
+        """
+        if not self._ready():
+            return False
+        try:
+            ec, output = self._exec_with_exit_code(
+                self._coraza_container,
+                ["kill", "-HUP", "1"],
+                timeout=10,
+            )
+            if ec == 0:
+                logger.info("coraza-spoa container signaled to reopen log (SIGHUP to PID 1)")
+                return True
+            logger.warning("kill -HUP 1 in coraza container failed (ec=%s): %s", ec, output)
+        except Exception as exc:
+            logger.warning("kill -HUP 1 in coraza container failed: %s", exc)
+        return False
+
     # ------------------------------------------------------------------
     # Vector operations
     # ------------------------------------------------------------------

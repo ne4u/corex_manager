@@ -67,6 +67,17 @@ class RuntimeBackend(ABC):
     def restart_coraza(self) -> bool:
         """Restart the Coraza SPOA workload. Returns True on success."""
 
+    @abstractmethod
+    def reopen_coraza_log(self) -> bool:
+        """Signal Coraza SPOA to reopen its log file (SIGHUP to PID 1).
+
+        Used by the WAF log rotator after renaming ``coraza-spoa.log`` —
+        coraza-spoa handles SIGHUP by reloading its config, which re-creates
+        the application loggers and re-opens ``log_file`` by name, so new
+        events land in a fresh file while in-flight writes finish in the
+        renamed file. Returns True on success.
+        """
+
     # ------------------------------------------------------------------
     # Vector operations
     # ------------------------------------------------------------------
