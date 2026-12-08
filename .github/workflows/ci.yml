@@ -180,13 +180,13 @@ jobs:
             file: backend/Dockerfile
           - name: frontend
             context: frontend
-            file: Dockerfile
+            file: frontend/Dockerfile
           - name: corex
             context: .
             file: haproxy/Dockerfile
           - name: mcp-gateway-rs
             context: mcp-gateway-rs
-            file: Dockerfile
+            file: mcp-gateway-rs/Dockerfile
           - name: mcp-server
             context: .
             file: mcp-server/Dockerfile

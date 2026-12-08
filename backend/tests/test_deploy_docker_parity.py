@@ -8,6 +8,7 @@ Prime Directive: Docker Compose Must Not Break.
 """
 
 import inspect
+from pathlib import Path
 
 import pytest
 
@@ -17,7 +18,8 @@ def deploy_module():
     """Import deploy.py as a module."""
     import importlib.util
 
-    spec = importlib.util.spec_from_file_location("deploy", "/Users/akauffman/CascadeProjects/corex_manager/deploy.py")
+    repo_root = Path(__file__).resolve().parents[2]
+    spec = importlib.util.spec_from_file_location("deploy", repo_root / "deploy.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
