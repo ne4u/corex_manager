@@ -2,6 +2,10 @@ name: corex
 services:
   api:
     container_name: api
+    # Prebuilt multi-arch images are published to GHCR for every main commit.
+    # The installer pins COREX_IMAGE_TAG to the commit's short SHA and pulls
+    # instead of building; `docker compose build` still works for local dev.
+    image: ${COREX_IMAGE_REGISTRY:-ghcr.io/ne4u}/corex-api:${COREX_IMAGE_TAG:-main}
     build:
       context: .
       dockerfile: backend/Dockerfile
@@ -67,6 +71,7 @@ services:
 
   corex:
     container_name: corex
+    image: ${COREX_IMAGE_REGISTRY:-ghcr.io/ne4u}/corex-haproxy:${COREX_IMAGE_TAG:-main}
     build:
       context: .
       dockerfile: haproxy/Dockerfile
@@ -251,6 +256,7 @@ services:
 
   frontend:
     container_name: frontend
+    image: ${COREX_IMAGE_REGISTRY:-ghcr.io/ne4u}/corex-frontend:${COREX_IMAGE_TAG:-main}
     build:
       context: ./frontend
       dockerfile: Dockerfile
@@ -271,6 +277,7 @@ services:
   # backend imports mcp-gateway.upstream for catalog fetching.
   mcp-gateway-rs:
     container_name: mcp-gateway-rs
+    image: ${COREX_IMAGE_REGISTRY:-ghcr.io/ne4u}/corex-mcp-gateway-rs:${COREX_IMAGE_TAG:-main}
     build:
       context: ./mcp-gateway-rs
       dockerfile: Dockerfile
@@ -304,6 +311,7 @@ services:
   # Postgres/Valkey access — it no longer imports the backend app.
   mcp-server:
     container_name: mcp-server
+    image: ${COREX_IMAGE_REGISTRY:-ghcr.io/ne4u}/corex-mcp-server:${COREX_IMAGE_TAG:-main}
     build:
       context: .
       dockerfile: mcp-server/Dockerfile

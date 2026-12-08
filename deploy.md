@@ -10,8 +10,10 @@ workstation to a remote machine or when deploying to Kubernetes.
 
 `install.sh` is an idempotent Bash installer/updater for Docker Compose and
 Docker Swarm. It tracks the `main` branch by default, resolves that branch to
-an immutable commit, downloads the source archive for that commit, builds or
-pulls current container images, and starts the selected target.
+an immutable commit, downloads the source archive for that commit, pulls the
+prebuilt multi-arch container images that CI published for that exact commit
+(or builds them locally when no prebuilt image exists), and starts the
+selected target.
 
 The curl command only downloads the script. Inspect it before running it; do
 not pipe it directly into a shell:
@@ -113,14 +115,26 @@ unavailable.
 
 For `--target compose` the installer:
 
-1. validates the compose configuration,
-2. pulls external images (`postgres`, `valkey`, `coraza-spoa`, `vector`,
-   `varnish`, `cap`, and `busybox`),
-3. builds the local API, HAProxy/corex, frontend, MCP gateway, and MCP server
-   images with `--pull` so updated base-image layers are included,
-4. runs `docker compose up -d --remove-orphans`, and
-5. waits for `https://127.0.0.1:8000/health` and checks for unexpectedly
+1. checks whether CI published prebuilt images for the resolved commit
+   (`ghcr.io/ne4u/corex-*` at the commit's 12-character short SHA, multi-arch
+   amd64+arm64),
+2. validates the compose configuration,
+3. when prebuilt images exist: pulls all images (prebuilt coreX images plus
+   external `postgres`, `valkey`, `coraza-spoa`, `vector`, `varnish`, `cap`,
+   and `busybox`) and skips the local build entirely,
+4. when no prebuilt image exists for the commit (for example a pull request
+   or feature-branch `--ref`): falls back to pulling external images and
+   building the API, HAProxy/corex, frontend, MCP gateway, and MCP server
+   images locally with `--pull`,
+5. runs `docker compose up -d --remove-orphans`, and
+6. waits for `https://127.0.0.1:8000/health` and checks for unexpectedly
    exited services.
+
+Because the compose services carry both `image:` and `build:` in
+`docker-compose.yml`, locally built images are tagged with the same
+registry-style names the prebuilt path uses, so both paths deploy uniformly.
+Override `COREX_IMAGE_REGISTRY` when mirroring the prebuilt images into your
+own registry.
 
 When `HA_ENABLED=true` in `.env`, the installer automatically uses both
 `docker-compose.yml` and `docker-compose.ha.yml`.
@@ -128,11 +142,20 @@ When `HA_ENABLED=true` in `.env`, the installer automatically uses both
 ### Docker Swarm behavior
 
 For `--target swarm`, run the installer on a Swarm manager. Swarm must already
-be initialized. The installer builds commit-tagged images for API,
-HAProxy/corex, frontend, Rust MCP gateway, and MCP server, then runs
-`docker stack deploy` with the matching `SWARM_*_IMAGE` values.
+be initialized. When prebuilt images exist for the resolved commit, the
+installer deploys the registry-hosted images directly — no local build at
+all — and passes the matching `SWARM_*_IMAGE` values to
+`docker stack deploy`. Because every Swarm node can pull from GHCR, this
+works on multi-node Swarms without any additional registry:
 
-For a multi-node Swarm, pass a registry so workers can pull those images:
+```bash
+sudo ./corex-install.sh install --target swarm --stack-name corex
+```
+
+When no prebuilt image exists for the commit, the installer builds
+commit-tagged images locally instead. Local images only exist on the node
+that built them, so a multi-node Swarm then requires a registry workers can
+pull from:
 
 ```bash
 sudo ./corex-install.sh install \
@@ -141,18 +164,23 @@ sudo ./corex-install.sh install \
   --stack-name corex
 ```
 
+Passing `--registry` always builds and pushes to your own registry (for
+example when mirroring is policy), even when prebuilt images are available.
 The installer refuses local-only images on multi-node Swarms unless
 `--allow-local-multi-node` is explicitly supplied. Registry credentials must
 already be available through `docker login`.
 
 ### Updates, backups, and rollback cautions
 
-Every update creates a new release directory. If the build fails before
-deployment, the previous `current` release remains active. Re-running the same
-update is safe. Even when the source commit has not changed, the default update
-path still pulls external images and rebuilds local images with `--pull`; this
-is how mutable base-image security updates are picked up. Use `--no-cache` for
-a slower, more thorough rebuild of OS packages in image layers.
+Every update creates a new release directory. If the build or pull fails
+before deployment, the previous `current` release remains active. Re-running
+the same update is safe. Prebuilt images are pinned to the exact commit SHA,
+so base-image security updates flow in through new commits on `main` (CI
+republishes on every push). When running a local build — the fallback path or
+`--build-local` — external images are pulled and local images built with
+`--pull` so mutable base-image security updates are picked up. Use
+`--no-cache` for a slower, more thorough rebuild of OS packages in image
+layers.
 
 Before an update, the installer copies `.env` and installer state to
 `backups/<timestamp>/`. When a local PostgreSQL container is present it also
@@ -173,9 +201,10 @@ well if you need to return to an earlier version.
 | `--path DIR` | Installation root | `/opt/corex_manager` |
 | `--ref REF` | Branch, tag, or commit to install | `main` |
 | `--stack-name NAME` | Swarm stack name | `corex` |
-| `--registry REGISTRY` | Registry prefix for Swarm images | local single-node images |
-| `--image-tag TAG` | Override Swarm image tag | short commit SHA |
+| `--registry REGISTRY` | Registry prefix for Swarm images; forces build + push to your registry | prebuilt GHCR images |
+| `--image-tag TAG` | Override the image tag | 12-char short commit SHA |
 | `--keep-releases N` | Prior release trees to retain | `5` |
+| `--build-local` | Always build images locally, even when prebuilt images exist | disabled |
 | `--skip-build` | Redeploy staged source without rebuilding | disabled |
 | `--no-cache` | Disable Docker build cache | disabled |
 | `--skip-backup` | Skip pre-update backup | disabled |
@@ -185,6 +214,23 @@ well if you need to return to an earlier version.
 `COREX_REF` and `COREX_INSTALL_DIR` can be used instead of `--ref` and
 `--path`. `COREX_COMMIT` and `COREX_ARCHIVE_URL` are advanced testing or
 air-gapped overrides and are not needed for normal installations.
+`COREX_IMAGE_REGISTRY` overrides the prebuilt image registry namespace
+(default `ghcr.io/ne4u`) for mirrored or air-gapped environments.
+
+### CI image publishing
+
+`.github/workflows/publish-images.yml` builds all five coreX service images
+for `linux/amd64` and `linux/arm64` on every push to `main` and pushes them to
+GHCR with two tags: the commit's 12-character short SHA (immutable — this is
+what the installer pins) and the moving `main` tag. Images carry SLSA build
+provenance attestations. A retention job prunes SHA-tagged versions beyond
+the newest 20 per package; `main` is never pruned.
+
+One-time maintainer setup: after the first publish run, open each auto-created
+`corex-api`, `corex-haproxy`, `corex-frontend`, `corex-mcp-gateway-rs`, and
+`corex-mcp-server` package under the `ne4u` account on GitHub and set its
+visibility to **public**. Until then anonymous pulls fail and installers
+silently use the local-build fallback.
 
 ## Dependency update automation
 

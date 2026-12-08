@@ -52,8 +52,9 @@ Varnish disk cache, Valkey, CAPTCHA) via Docker Compose.
 Requirements: a Linux Docker host with Docker and the Compose plugin.
 
 Download the installer, inspect it, and then run it. The installer creates the
-initial `.env` automatically, generates strong secrets, builds the containers,
-and starts the stack:
+initial `.env` automatically, generates strong secrets, pulls the prebuilt
+multi-arch container images published by CI for the exact commit (building
+locally only when no prebuilt image exists), and starts the stack:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ne4u/corex_manager/main/install.sh -o corex-install.sh

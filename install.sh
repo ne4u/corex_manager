@@ -23,8 +23,13 @@ STACK_NAME="corex"
 STACK_NAME_SET=0
 REGISTRY=""
 IMAGE_TAG=""
+IMAGE_REGISTRY="${COREX_IMAGE_REGISTRY:-ghcr.io/ne4u}"
+# Normalize: a trailing slash would produce double slashes in image refs.
+IMAGE_REGISTRY="${IMAGE_REGISTRY%/}"
+PREBUILT_IMAGE_NAMES=(corex-api corex-haproxy corex-frontend corex-mcp-gateway-rs corex-mcp-server)
 KEEP_RELEASES=5
 SKIP_BUILD=0
+BUILD_LOCAL=0
 NO_CACHE=0
 SKIP_BACKUP=0
 SKIP_HEALTH_CHECK=0
@@ -62,9 +67,10 @@ Options:
   --path DIR               Installation root (default: /opt/corex_manager)
   --ref REF                Git branch, tag, or commit (default: main)
   --stack-name NAME        Docker Swarm stack name (default: corex)
-  --registry REGISTRY      Registry prefix for multi-node Swarm images
-  --image-tag TAG          Override locally built Swarm image tag
+  --registry REGISTRY      Push Swarm images to your own registry (forces local build)
+  --image-tag TAG          Override the image tag (default: 12-char short commit SHA)
   --keep-releases N        Number of prior release trees to retain (default: 5)
+  --build-local            Always build images locally, even when prebuilt images exist
   --skip-build             Do not rebuild local images; only redeploy staged source
   --no-cache               Disable Docker build cache (slower; refreshes OS packages)
   --skip-backup            Skip pre-update configuration/database backup
@@ -78,6 +84,13 @@ Environment overrides:
   COREX_REF                Same as --ref
   COREX_COMMIT             Use an explicit commit SHA (advanced/testing)
   COREX_ARCHIVE_URL        Use an explicit source archive URL (advanced/testing)
+  COREX_IMAGE_REGISTRY     Registry namespace for prebuilt images (default: ghcr.io/ne4u)
+
+Image builds:
+  CI publishes multi-arch (amd64+arm64) images for every commit on main. The
+  installer pins the resolved commit's short SHA and pulls those prebuilt
+  images instead of building locally. When no prebuilt image exists for the
+  target commit (e.g. a pull request ref), it falls back to a local build.
 
 Examples:
   sudo ./corex-install.sh install --target compose
@@ -607,13 +620,12 @@ perform_backup() {
     if [ "$TARGET" = "compose" ]; then
         project_dir=$(current_project_dir)
         if [ -n "$project_dir" ]; then
-            set_compose_files
-            postgres_cid=$(cd "$project_dir" && docker compose "${COMPOSE_FILES[@]}" ps -q postgres 2>/dev/null | head -n 1 || true)
+            postgres_cid=$(compose_env "$project_dir" ps -q postgres 2>/dev/null | head -n 1 || true)
             if [ -n "$postgres_cid" ]; then
                 require_cmd gzip
                 dump_file="$backup_dir/postgres.sql.gz"
                 log "Creating PostgreSQL backup at $dump_file..."
-                if ! (cd "$project_dir" && docker compose "${COMPOSE_FILES[@]}" exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"') | gzip >"$dump_file"; then
+                if ! compose_env "$project_dir" exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip >"$dump_file"; then
                     die "PostgreSQL backup failed; rerun with --skip-backup to update anyway"
                 fi
             else
@@ -637,21 +649,48 @@ perform_backup() {
     fi
 }
 
-compose_validate() {
+# Run docker compose in the given project directory with the image registry
+# and tag pinned in the environment (shell env takes precedence over .env in
+# compose interpolation), so every compose invocation resolves identical
+# image references.
+compose_env() {
+    local project_dir="$1"
+    shift
     set_compose_files
-    (cd "$RELEASE_DIR" && docker compose "${COMPOSE_FILES[@]}" config --quiet) \
+    (cd "$project_dir" && env COREX_IMAGE_REGISTRY="$IMAGE_REGISTRY" COREX_IMAGE_TAG="$IMAGE_TAG" \
+        docker compose "${COMPOSE_FILES[@]}" "$@")
+}
+
+# Check whether CI published prebuilt images for the target commit. Public
+# GHCR packages allow anonymous manifest inspection without docker login.
+prebuilt_images_available() {
+    local name
+    for name in "${PREBUILT_IMAGE_NAMES[@]}"; do
+        docker manifest inspect "$IMAGE_REGISTRY/$name:$IMAGE_TAG" >/dev/null 2>&1 || return 1
+    done
+    return 0
+}
+
+compose_validate() {
+    compose_env "$RELEASE_DIR" config --quiet \
         || die "docker compose configuration validation failed"
 }
 
 compose_pull_and_build() {
-    set_compose_files
     if [ "$SKIP_BUILD" -eq 1 ]; then
         log "Skipping local image build because --skip-build was supplied."
         return 0
     fi
 
+    if [ "$USE_PREBUILT" -eq 1 ]; then
+        log "Pulling prebuilt container images..."
+        compose_env "$RELEASE_DIR" pull \
+            || die "failed to pull prebuilt container images"
+        return 0
+    fi
+
     log "Pulling external container images..."
-    (cd "$RELEASE_DIR" && docker compose "${COMPOSE_FILES[@]}" pull --ignore-buildable) \
+    compose_env "$RELEASE_DIR" pull --ignore-buildable \
         || die "failed to pull external container images"
 
     local build_args=(--pull)
@@ -660,21 +699,19 @@ compose_pull_and_build() {
     fi
 
     log "Building local container images..."
-    (cd "$RELEASE_DIR" && docker compose "${COMPOSE_FILES[@]}" build "${build_args[@]}") \
+    compose_env "$RELEASE_DIR" build "${build_args[@]}" \
         || die "docker compose build failed"
 }
 
 compose_up() {
-    set_compose_files
     log "Starting Docker Compose services..."
-    (cd "$RELEASE_DIR" && docker compose "${COMPOSE_FILES[@]}" up -d --remove-orphans) \
+    compose_env "$RELEASE_DIR" up -d --remove-orphans \
         || die "docker compose up failed"
 }
 
 compose_check_exited() {
     local exited service bad=0
-    set_compose_files
-    exited=$(cd "$RELEASE_DIR" && docker compose "${COMPOSE_FILES[@]}" ps --status exited --format '{{.Service}}' 2>/dev/null || true)
+    exited=$(compose_env "$RELEASE_DIR" ps --status exited --format '{{.Service}}' 2>/dev/null || true)
     [ -n "$exited" ] && while IFS= read -r service; do
         # coraza-spoa-init is an intentional one-shot completed service.
         [ "$service" = "coraza-spoa-init" ] && continue
@@ -688,13 +725,24 @@ EOF
 }
 
 swarm_check_prerequisites() {
-    local state node_count
+    local state
     state=$(docker info --format '{{.Swarm.LocalNodeState}}' 2>/dev/null || printf 'unavailable')
     [ "$state" = "active" ] || die "Docker Swarm is not active; run 'docker swarm init' on the manager or join workers first"
+}
 
+# Local images only exist on the node that built them. Multi-node Swarms are
+# fine without --registry when prebuilt registry-hosted images are in use,
+# because every node can pull them; the guard only applies to local builds.
+swarm_validate_image_distribution() {
+    [ "$TARGET" = "swarm" ] || return 0
+    [ -z "$REGISTRY" ] || return 0
+    [ "$USE_PREBUILT" -eq 0 ] || return 0
+    [ "$ALLOW_LOCAL_MULTI_NODE" -eq 0 ] || return 0
+
+    local node_count
     node_count=$(docker node ls --format '{{.ID}}' 2>/dev/null | sed '/^$/d' | wc -l | tr -d ' ')
-    if [ "${node_count:-0}" -gt 1 ] && [ -z "$REGISTRY" ] && [ "$ALLOW_LOCAL_MULTI_NODE" -eq 0 ]; then
-        die "multi-node Swarm requires --registry so worker nodes can pull locally built images (or --allow-local-multi-node)"
+    if [ "${node_count:-0}" -gt 1 ]; then
+        die "multi-node Swarm with locally built images requires --registry so workers can pull them (or --allow-local-multi-node; prebuilt images are only published for main-branch commits)"
     fi
 }
 
@@ -702,6 +750,8 @@ swarm_image_ref() {
     local name="$1"
     if [ -n "$REGISTRY" ]; then
         printf '%s/%s:%s' "${REGISTRY%/}" "$name" "$IMAGE_TAG"
+    elif [ "${USE_PREBUILT:-0}" -eq 1 ]; then
+        printf '%s/%s:%s' "${IMAGE_REGISTRY%/}" "$name" "$IMAGE_TAG"
     else
         printf '%s:%s' "$name" "$IMAGE_TAG"
     fi
@@ -731,7 +781,10 @@ swarm_build_images() {
         return 0
     }
 
-    [ -n "$IMAGE_TAG" ] || IMAGE_TAG=$(printf '%s' "$COMMIT" | cut -c1-12)
+    if [ "$USE_PREBUILT" -eq 1 ] && [ -z "$REGISTRY" ]; then
+        log "Using prebuilt images from $IMAGE_REGISTRY; no local build needed."
+        return 0
+    fi
 
     build_one_swarm_image corex-api backend/Dockerfile .
     build_one_swarm_image corex-haproxy haproxy/Dockerfile .
@@ -742,7 +795,6 @@ swarm_build_images() {
 
 swarm_deploy() {
     local ha_enabled stack_env deploy_args
-    [ -n "$IMAGE_TAG" ] || IMAGE_TAG=$(printf '%s' "$COMMIT" | cut -c1-12)
     ha_enabled=$(env_get HA_ENABLED "$INSTALL_DIR/.env")
 
     if is_true "$ha_enabled"; then
@@ -970,6 +1022,7 @@ parse_args() {
                 shift
                 ;;
             --skip-build) SKIP_BUILD=1 ;;
+            --build-local) BUILD_LOCAL=1 ;;
             --no-cache) NO_CACHE=1 ;;
             --skip-backup) SKIP_BACKUP=1 ;;
             --skip-health-check) SKIP_HEALTH_CHECK=1 ;;
@@ -1058,6 +1111,34 @@ main() {
     COMMIT=$(resolve_commit)
     log "Resolved $REF to commit $COMMIT"
 
+    # All locally built and prebuilt images share the 12-char short SHA tag,
+    # tying deployed image content to the exact resolved commit. With
+    # --skip-build no images are built or pulled, so pin the tag of the
+    # previously deployed commit instead — those are the only images
+    # guaranteed to exist locally.
+    if [ "$SKIP_BUILD" -eq 1 ] && [ -z "$IMAGE_TAG" ]; then
+        previous_commit=$(state_get COMMIT "$INSTALL_DIR/$STATE_FILENAME")
+        if [ -n "$previous_commit" ]; then
+            IMAGE_TAG=$(printf '%s' "$previous_commit" | cut -c1-12)
+        fi
+    fi
+    [ -n "$IMAGE_TAG" ] || IMAGE_TAG=$(printf '%s' "$COMMIT" | cut -c1-12)
+
+    USE_PREBUILT=0
+    if [ "$NO_DEPLOY" -eq 0 ] && [ "$SKIP_BUILD" -eq 0 ] && [ "$BUILD_LOCAL" -eq 0 ]; then
+        # Swarm with --registry means "build and push to my own registry", so
+        # prebuilt detection only applies to compose and registry-less swarm.
+        if [ "$TARGET" = "compose" ] || [ -z "$REGISTRY" ]; then
+            log "Checking for prebuilt images at $IMAGE_REGISTRY (tag $IMAGE_TAG)..."
+            if prebuilt_images_available; then
+                USE_PREBUILT=1
+                log "Prebuilt images found for this commit; skipping local build."
+            else
+                log "No prebuilt images found for this commit; falling back to local build."
+            fi
+        fi
+    fi
+
     prepare_install_root
 
     local archive_url="${COREX_ARCHIVE_URL:-https://github.com/${REPO}/archive/${COMMIT}.tar.gz}"
@@ -1078,6 +1159,7 @@ main() {
             compose_validate
             compose_pull_and_build
         else
+            swarm_validate_image_distribution
             swarm_build_images
         fi
     fi

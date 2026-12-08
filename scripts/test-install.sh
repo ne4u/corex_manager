@@ -233,6 +233,201 @@ EOF
         || fail "legacy .env was not detected as an existing installation"
 }
 
+# ---------------------------------------------------------------------------
+# Docker shim integration tests
+#
+# A fake `docker` binary is prepended to PATH so full deploy-mode installer
+# runs can be tested without a Docker daemon. The shim logs every invocation
+# (plus the image pinning env vars the installer injects) to $DOCKER_SHIM_LOG
+# and simulates prebuilt manifest presence via $DOCKER_SHIM_MANIFEST_OK.
+# ---------------------------------------------------------------------------
+
+make_docker_shim() {
+    local shim_dir="$1"
+    mkdir -p "$shim_dir"
+    cat >"$shim_dir/docker" <<'SHIM'
+#!/usr/bin/env bash
+{
+    printf 'docker'
+    printf ' %s' "$@"
+    if [ "${1:-}" = "compose" ] && [ -n "${COREX_IMAGE_TAG:-}" ]; then
+        printf ' [tag=%s registry=%s]' "$COREX_IMAGE_TAG" "${COREX_IMAGE_REGISTRY:-}"
+    fi
+    if [ "${1:-}" = "stack" ] && [ -n "${SWARM_API_IMAGE:-}" ]; then
+        printf ' [api-image=%s]' "$SWARM_API_IMAGE"
+    fi
+    printf '\n'
+} >>"${DOCKER_SHIM_LOG:?DOCKER_SHIM_LOG is not set}"
+
+case "${1:-}" in
+    info)
+        # swarm_check_prerequisites parses this as the Swarm local node state.
+        printf 'active\n'
+        exit 0
+        ;;
+    manifest)
+        if [ "${DOCKER_SHIM_MANIFEST_OK:-1}" = "1" ]; then
+            printf '{"schemaVersion": 2}\n'
+            exit 0
+        fi
+        printf 'no such manifest\n' >&2
+        exit 1
+        ;;
+esac
+exit 0
+SHIM
+    chmod +x "$shim_dir/docker"
+}
+
+# Run install.sh as a child process with the shimmed PATH and fixture env.
+# Returns the installer's exit code without triggering the caller's set -e.
+run_installer_with_shim() {
+    local shim_dir="$1" shim_log="$2" manifest_ok="$3"
+    shift 3
+    local saved_path="$PATH" rc
+    export PATH="$shim_dir:$PATH"
+    export DOCKER_SHIM_LOG="$shim_log" DOCKER_SHIM_MANIFEST_OK="$manifest_ok"
+    env COREX_COMMIT="${COMMIT_OVERRIDE:-$TEST_COMMIT}" COREX_ARCHIVE_URL="file://$ARCHIVE" \
+        "$REPO_ROOT/install.sh" "$@" && rc=0 || rc=$?
+    export PATH="$saved_path"
+    unset DOCKER_SHIM_LOG DOCKER_SHIM_MANIFEST_OK
+    return "$rc"
+}
+
+# The prebuilt image tag is the 12-char short SHA of the resolved commit.
+TEST_SHORT_SHA=$(printf '%s' "$TEST_COMMIT" | cut -c1-12)
+
+test_prebuilt_pulls_instead_of_building() {
+    local install_dir="$TMP_ROOT/install-prebuilt" shim_dir="$TMP_ROOT/shim-prebuilt" \
+        shim_log="$TMP_ROOT/shim-prebuilt.log" run_log="$TMP_ROOT/prebuilt-install.log" rc
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        install --path "$install_dir" --target compose --skip-health-check \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "prebuilt install run failed"
+    fi
+
+    grep -q 'Prebuilt images found for this commit' "$run_log" \
+        || fail "prebuilt detection message missing"
+    grep -q "manifest inspect ghcr.io/ne4u/corex-api:$TEST_SHORT_SHA" "$shim_log" \
+        || fail "installer did not probe the prebuilt manifest for the commit tag"
+    grep -q -E '^docker compose .* pull \[tag='"$TEST_SHORT_SHA"' registry=ghcr\.io/ne4u\]$' "$shim_log" \
+        || fail "compose pull with pinned image env not found in shim log"
+    if grep -q -E '^docker compose .* build' "$shim_log"; then
+        fail "compose build ran even though prebuilt images were available"
+    fi
+}
+
+test_missing_prebuilt_falls_back_to_build() {
+    local install_dir="$TMP_ROOT/install-fallback" shim_dir="$TMP_ROOT/shim-fallback" \
+        shim_log="$TMP_ROOT/shim-fallback.log" run_log="$TMP_ROOT/fallback-install.log" rc
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    run_installer_with_shim "$shim_dir" "$shim_log" 0 \
+        install --path "$install_dir" --target compose --skip-health-check \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "fallback install run failed"
+    fi
+
+    grep -q 'falling back to local build' "$run_log" \
+        || fail "fallback message missing"
+    grep -q -E '^docker compose .* build' "$shim_log" \
+        || fail "compose build did not run in fallback mode"
+}
+
+test_build_local_forces_build() {
+    local install_dir="$TMP_ROOT/install-build-local" shim_dir="$TMP_ROOT/shim-build-local" \
+        shim_log="$TMP_ROOT/shim-build-local.log" run_log="$TMP_ROOT/build-local-install.log" rc
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        install --path "$install_dir" --target compose --skip-health-check --build-local \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "--build-local install run failed"
+    fi
+
+    grep -q -E '^docker compose .* build' "$shim_log" \
+        || fail "compose build did not run with --build-local"
+    if grep -q 'manifest inspect' "$shim_log"; then
+        fail "prebuilt detection should be skipped entirely with --build-local"
+    fi
+}
+
+test_swarm_prebuilt_deploys_ghcr_refs() {
+    local install_dir="$TMP_ROOT/install-swarm-prebuilt" shim_dir="$TMP_ROOT/shim-swarm" \
+        shim_log="$TMP_ROOT/shim-swarm.log" run_log="$TMP_ROOT/swarm-install.log" rc
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        install --path "$install_dir" --target swarm --skip-health-check \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "swarm prebuilt install run failed"
+    fi
+
+    grep -q 'Using prebuilt images' "$run_log" \
+        || fail "swarm prebuilt message missing"
+    grep -q "api-image=ghcr.io/ne4u/corex-api:$TEST_SHORT_SHA" "$shim_log" \
+        || fail "swarm deploy did not use the prebuilt GHCR image ref"
+    if grep -q -E '^docker build' "$shim_log"; then
+        fail "swarm built images locally even though prebuilt images were available"
+    fi
+}
+
+test_skip_build_pins_previous_commit_tag() {
+    local install_dir="$TMP_ROOT/install-skip-build" shim_dir="$TMP_ROOT/shim-skip-build"         shim_log="$TMP_ROOT/shim-skip-build.log" run_log="$TMP_ROOT/skip-build-update.log" rc
+    local new_commit="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    # Initial install at TEST_COMMIT, then update to a different commit with
+    # --skip-build. No images are built or pulled for the new commit, so the
+    # compose invocations must pin the original commit's tag — those are the
+    # only images guaranteed to exist locally.
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        install --path "$install_dir" --target compose --skip-health-check \
+        >"$TMP_ROOT/skip-build-install.log" 2>&1 && rc=0 || rc=$?
+    [ "$rc" -eq 0 ] || { cat "$TMP_ROOT/skip-build-install.log" >&2; fail "initial install failed"; }
+
+    : >"$shim_log"
+    COMMIT_OVERRIDE="$new_commit" run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        update --path "$install_dir" --target compose --skip-health-check --skip-build \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+    unset COMMIT_OVERRIDE
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "--skip-build update run failed"
+    fi
+
+    grep -q -E '^docker compose .* up .* \[tag='"$TEST_SHORT_SHA"' ' "$shim_log" \
+        || fail "--skip-build update did not pin the previously deployed commit tag"
+    if grep -q 'manifest inspect' "$shim_log"; then
+        fail "prebuilt detection should not run with --skip-build"
+    fi
+}
+
 make_archive
 test_fresh_install
 test_update_preserves_env
@@ -240,5 +435,10 @@ test_auto_detects_existing_install_as_update
 test_upgrade_alias
 test_missing_requirement_reports_os_package_command
 test_legacy_env_migration
+test_prebuilt_pulls_instead_of_building
+test_missing_prebuilt_falls_back_to_build
+test_build_local_forces_build
+test_swarm_prebuilt_deploys_ghcr_refs
+test_skip_build_pins_previous_commit_tag
 
 printf 'install.sh structural tests passed\n'

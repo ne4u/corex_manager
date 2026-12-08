@@ -35,7 +35,11 @@
 #   VALKEY_SENTINEL_HOSTS=valkey-sentinel:26379
 #   VALKEY_SENTINEL_SERVICE=mymaster
 #
-# Image names (override if using a registry):
+# Image names — the installer injects these at deploy time. By default they
+# point at the prebuilt multi-arch GHCR images published by CI for the
+# installer's target commit (ghcr.io/ne4u/<name>:<short-sha>); the values
+# below are only fallbacks for manual stack deploys. Override when mirroring
+# images into your own registry:
 #   SWARM_API_IMAGE=corex-api:latest
 #   SWARM_HAPROXY_IMAGE=corex-haproxy:latest
 #   SWARM_FRONTEND_IMAGE=corex-frontend:latest

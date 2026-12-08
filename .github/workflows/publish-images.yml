@@ -1,0 +1,137 @@
+name: Publish images
+
+# Builds multi-arch (amd64 + arm64) images for all coreX services and pushes
+# them to GHCR on every push to main. The installer pulls these prebuilt
+# images by default (keyed by 12-char commit SHA) and falls back to a local
+# build when no image exists for the target commit.
+#
+# Weekly schedule runs the retention cleanup only (no rebuilds — re-pushing a
+# SHA tag with newer base-image content would violate the installer's
+# assumption that a SHA tag is immutable content for that commit).
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+  schedule:
+    - cron: "23 4 * * 0"
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: publish-images
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Publish ${{ matrix.name }}
+    runs-on: ubuntu-latest
+    if: github.event_name != 'schedule'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: corex-api
+            context: .
+            file: backend/Dockerfile
+          - name: corex-frontend
+            context: frontend
+            file: frontend/Dockerfile
+          - name: corex-haproxy
+            context: .
+            file: haproxy/Dockerfile
+          - name: corex-mcp-gateway-rs
+            context: mcp-gateway-rs
+            file: mcp-gateway-rs/Dockerfile
+          - name: corex-mcp-server
+            context: .
+            file: mcp-server/Dockerfile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        run: |
+          echo "short_sha=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+
+      # QEMU benchmarking note: emulated arm64 Rust compilation is slow. If
+      # job durations prove painful, migrate to native ubuntu-24.04-arm
+      # runners with the split build-push-by-digest + imagetools-merge
+      # pattern — only this job needs to change, nothing downstream.
+      # The separate `publish-` cache scope keeps arm64 layers from evicting
+      # the amd64-only PR-validation cache used by ci.yml.
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: true
+          tags: |
+            ghcr.io/ne4u/${{ matrix.name }}:${{ steps.meta.outputs.short_sha }}
+            ghcr.io/ne4u/${{ matrix.name }}:main
+          cache-from: type=gha,scope=publish-${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=publish-${{ matrix.name }}
+
+      - name: Verify multi-arch manifest
+        run: |
+          docker buildx imagetools inspect \
+            "ghcr.io/ne4u/${{ matrix.name }}:${{ steps.meta.outputs.short_sha }}"
+
+  retention-cleanup:
+    name: Prune old SHA-tagged image versions
+    runs-on: ubuntu-latest
+    needs: build
+    # Retention is independent of build success, and on the weekly schedule
+    # the build job is skipped entirely.
+    if: always()
+    steps:
+      # Keeps the newest 20 SHA-tagged versions per package. Versions tagged
+      # `main` are never deleted. Untagged attestation-referrer manifests are
+      # left alone — they are tiny and deleting them would break provenance
+      # for the images they attest.
+      - name: Delete SHA-tagged versions beyond the newest 20
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for pkg in corex-api corex-haproxy corex-frontend corex-mcp-gateway-rs corex-mcp-server; do
+            echo "== $pkg =="
+            ids=$(
+              gh api --paginate "/user/packages/container/$pkg/versions" 2>/dev/null |
+                jq -s -r '
+                  add // [] |
+                  [.[] |
+                    select(.metadata.container.tags != null) |
+                    select(.metadata.container.tags | index("main") | not) |
+                    select(any(.metadata.container.tags[]; test("^[0-9a-f]{12}$"))) |
+                    {id, created_at}] |
+                  sort_by(.created_at) | reverse | .[20:] | .[].id'
+            ) || { echo "unable to list versions for $pkg (package may not exist yet); skipping"; continue; }
+            if [ -z "$ids" ]; then
+              echo "nothing to prune"
+              continue
+            fi
+            for id in $ids; do
+              echo "deleting $pkg version $id"
+              gh api -X DELETE "/user/packages/container/$pkg/versions/$id"
+            done
+          done

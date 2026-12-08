@@ -56,6 +56,9 @@ services:
   # -------------------------------------------------------------------------
   corex2:
     container_name: corex2
+    # Same image as the primary corex service in docker-compose.yml — both
+    # HAProxy instances share one image instead of building twice.
+    image: ${COREX_IMAGE_REGISTRY:-ghcr.io/ne4u}/corex-haproxy:${COREX_IMAGE_TAG:-main}
     build:
       context: .
       dockerfile: haproxy/Dockerfile

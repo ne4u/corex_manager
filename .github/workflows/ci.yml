@@ -168,6 +168,14 @@ jobs:
       - name: Validate Docker Swarm stack file
         run: docker compose -f docker-swarm.yml config --quiet
 
+      # The installer pins these when pulling prebuilt images; prove the
+      # interpolation resolves with them set, not just with the defaults.
+      - name: Validate compose config with prebuilt image vars
+        run: |
+          export COREX_IMAGE_REGISTRY=ghcr.io/ne4u COREX_IMAGE_TAG=0123456789ab
+          docker compose -f docker-compose.yml config --quiet
+          docker compose -f docker-compose.yml -f docker-compose.ha.yml config --quiet
+
   docker-build:
     name: Docker build (${{ matrix.name }})
     runs-on: ubuntu-latest

@@ -28,6 +28,12 @@
   },
   "packageRules": [
     {
+      "matchPackageNames": [
+        "ghcr.io/ne4u/{/,}**"
+      ],
+      "enabled": false
+    },
+    {
       "matchManagers": [
         "npm"
       ],
