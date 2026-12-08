@@ -206,3 +206,39 @@ jobs:
           provenance: false
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  ci-complete:
+    name: CI complete
+    runs-on: ubuntu-latest
+    needs:
+      - backend
+      - frontend
+      - rust
+      - renovate-config
+      - install-script
+      - compose-config
+      - docker-build
+    if: always()
+    steps:
+      - name: Verify all required jobs succeeded
+        env:
+          NEEDS_JSON: ${{ toJson(needs) }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          failed = {
+              name: data["result"]
+              for name, data in sorted(needs.items())
+              if data["result"] != "success"
+          }
+          if failed:
+              print("Required CI jobs did not succeed:")
+              for name, result in failed.items():
+                  print(f"- {name}: {result}")
+              sys.exit(1)
+          print("All required CI jobs succeeded.")
+          PY

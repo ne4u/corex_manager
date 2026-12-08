@@ -447,15 +447,23 @@ extract_source_archive() {
 }
 
 stage_release() {
-    local timestamp short_sha
+    local timestamp short_sha release_name attempt
     timestamp=$(date -u +%Y%m%d%H%M%S)
     short_sha=$(printf '%s' "$COMMIT" | cut -c1-12)
-    RELEASE_DIR="$INSTALL_DIR/releases/${timestamp}-${short_sha}"
+    release_name="${timestamp}-${short_sha}"
+    RELEASE_DIR="$INSTALL_DIR/releases/$release_name"
 
-    [ ! -e "$RELEASE_DIR" ] || die "release directory already exists: $RELEASE_DIR"
+    # Multiple rapid updates to the same commit can occur within one second.
+    # Keep releases immutable and unique by adding a numeric suffix on collision.
+    attempt=2
+    while [ -e "$RELEASE_DIR" ]; do
+        release_name="${timestamp}-${short_sha}-${attempt}"
+        RELEASE_DIR="$INSTALL_DIR/releases/$release_name"
+        attempt=$((attempt + 1))
+    done
     mkdir -p "$RELEASE_DIR" || die "unable to create $RELEASE_DIR"
 
-    log "Staging release $timestamp-$short_sha..."
+    log "Staging release $release_name..."
     (cd "$SOURCE_ROOT" && tar -cf - .) | (cd "$RELEASE_DIR" && tar -xf -) \
         || die "failed to stage release source tree"
 
