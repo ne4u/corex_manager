@@ -18,6 +18,16 @@ as possible, and a fix or mitigation will be prioritized based on severity.
 coreX Manager is under active development. Only the latest release on the
 `main` branch receives security fixes.
 
+## Installer secret handling
+
+The curl-distributed `install.sh` installer is intended to be downloaded,
+inspected, and then executed — not piped directly into a shell. On a fresh
+install it creates the initial `.env` with restrictive permissions and fills
+empty security-sensitive values with random secrets. If it generates the
+initial admin password, that password is written once to a root-only
+`initial-admin-password` file in the installation root. Change the password
+after first login and remove that file.
+
 ## Production Hardening Checklist
 
 The Docker Compose defaults are tuned for local development. Before exposing

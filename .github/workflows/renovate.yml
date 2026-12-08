@@ -1,0 +1,37 @@
+name: Dependency updates
+
+on:
+  schedule:
+    # Weekly on Monday at 04:00 UTC. Renovate's own schedule in renovate.json
+    # additionally limits when branches/PRs are created.
+    - cron: "0 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+jobs:
+  renovate:
+    name: Renovate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Recommended repository setup for fully automatic CI on update PRs:
+      # create a PAT or GitHub App token with contents and pull-request write
+      # access, then store it as the RENOVATE_TOKEN Actions secret. The fallback
+      # GITHUB_TOKEN can create PRs, but their CI runs require manual approval.
+      # Also enable "Allow GitHub Actions to create and approve pull requests"
+      # in repository or organization Actions settings. The action intentionally
+      # does not use configurationFile: renovate.json is repository config and is
+      # discovered from the cloned repository, while configurationFile is for
+      # global self-hosted config.
+      - name: Self-hosted Renovate
+        uses: renovatebot/github-action@v48.0.2
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN || secrets.GITHUB_TOKEN }}
+        env:
+          RENOVATE_REPOSITORIES: ${{ github.repository }}

@@ -102,13 +102,16 @@ class TestDeployDockerTargetUnchanged:
 
         The deploy flow uses ``_compose_cmd(ha_enabled, ...)`` which expands
         to ``docker compose ...`` (HA off) or ``docker compose -f ... -f ...``
-        (HA on). Verify the helper is used and the compose actions are present.
+        (HA on). Builds are delegated to ``_build_and_start`` while up/restart
+        actions remain visible in the deploy flow.
         """
         src = inspect.getsource(deploy_module._deploy_docker)
         assert "_compose_cmd" in src
-        assert '"build"' in src
+        assert "_build_and_start" in src
         assert '"up -d"' in src
         assert '"restart' in src
+        build_src = inspect.getsource(deploy_module._build_and_start)
+        assert "build" in build_src
         # The _compose_cmd helper itself should produce "docker compose"
         assert hasattr(deploy_module, "_compose_cmd")
         assert "docker compose" in deploy_module._compose_cmd(False, "build")

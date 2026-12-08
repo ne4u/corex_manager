@@ -2,6 +2,213 @@
 
 `deploy.py` deploys the project to a remote Linux Docker host, Docker Swarm cluster, or Kubernetes cluster using `rsync`, `docker compose`, `docker stack`, and `helm`. It uses **selective rebuilds** — only rebuilding and redeploying services whose files changed since the last deploy.
 
+For installing or updating directly on a Linux Docker host, use the on-host
+`install.sh` installer described below. Use `deploy.py` when deploying from a
+workstation to a remote machine or when deploying to Kubernetes.
+
+## On-host install/update script
+
+`install.sh` is an idempotent Bash installer/updater for Docker Compose and
+Docker Swarm. It tracks the `main` branch by default, resolves that branch to
+an immutable commit, downloads the source archive for that commit, builds or
+pulls current container images, and starts the selected target.
+
+The curl command only downloads the script. Inspect it before running it; do
+not pipe it directly into a shell:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ne4u/corex_manager/main/install.sh -o corex-install.sh
+chmod +x corex-install.sh
+sudo ./corex-install.sh install --target compose
+```
+
+To update later, preferably download the current installer again and run:
+
+```bash
+sudo ./corex-install.sh update
+```
+
+If no command is supplied, the script auto-detects `install` vs `update` from
+the installation root. Installer state, a host-owned `.env`, a `current`
+symlink, or an existing release tree all count as a previous installation; in
+that case the script prints that it found an existing installation and runs an
+update automatically. `upgrade` is accepted as an alias for `update`. When a
+custom `--path` was used for the original installation, pass the same `--path`
+again so the installer can find that state. `status` shows the saved commit,
+target, release path, and basic service status:
+
+```bash
+sudo ./corex-install.sh status
+```
+
+### Initial `.env` creation
+
+On a fresh install the installer creates `/opt/corex_manager/.env` (or the
+equivalent path when `--path` is used) before any container starts. Operators
+do not need to copy `.env.example` manually. The generated file is mode `0600`
+and includes strong random values for empty security-sensitive settings such
+as `SECRET_KEY`, `POSTGRES_PASSWORD`, `VALKEY_PASSWORD`,
+`DATAPLANE_API_PASSWORD`, `CAP_ADMIN_KEY`, and the MCP secrets/tokens.
+
+If `ADMIN_PASSWORD` was not supplied in the environment, the installer writes
+a generated admin password to `<install-root>/initial-admin-password`, also
+mode `0600`. Retrieve it after installation, change the password in the UI,
+and remove the file:
+
+```bash
+sudo cat /opt/corex_manager/initial-admin-password
+```
+
+Existing `.env` files are never overwritten. Updates preserve existing values
+and append newly introduced active keys from the new `.env.example` with their
+example defaults. Existing secrets are not rotated automatically. In
+particular, the installer never changes an existing `POSTGRES_PASSWORD`
+because PostgreSQL ignores that variable after database initialization and a
+mismatch would break the API connection.
+
+### Installation layout
+
+The installer uses immutable release directories and a `current` symlink:
+
+```text
+/opt/corex_manager/
+  .env                         # persistent host-owned configuration
+  data/                        # persistent runtime data
+  backups/                     # pre-update backups
+  releases/<timestamp>-<sha>/  # immutable source trees
+  current -> releases/...      # active source tree
+  .corex-install-state         # target/ref/commit/release state
+  corex-install.sh             # canonical installer copy
+```
+
+Fresh installs write an absolute `DATA_DIR` such as
+`/opt/corex_manager/data`, so runtime state does not move when the active
+source release changes. Existing legacy installations that used a relative
+`DATA_DIR=./data` are migrated in place by rewriting only that path to the
+existing absolute data directory; data itself is not moved.
+
+### Missing operating-system prerequisites
+
+Before downloading or deploying, the installer checks for required commands
+such as `curl`, `tar`, `sed`, `awk`, `gzip` when backups are needed, `docker`,
+and the Docker Compose plugin for Compose targets. If anything is missing, it
+detects the operating system from `/etc/os-release` (or macOS) and prints the
+package-manager command to install the missing prerequisites, for example:
+
+```text
+Detected OS: Ubuntu 24.04 LTS (ubuntu)
+Install missing OS packages with:
+  sudo apt-get update
+  sudo apt-get install -y curl gawk docker.io docker-compose-v2
+```
+
+Supported package-manager families include apt, dnf/yum, apk, pacman, zypper,
+and Homebrew. The installer prints the commands but does not install packages
+or modify OS configuration itself. Docker package names and repository
+availability vary by distribution; for production Linux hosts, prefer Docker
+CE with the official Compose plugin when the distribution packages are old or
+unavailable.
+
+### Docker Compose behavior
+
+For `--target compose` the installer:
+
+1. validates the compose configuration,
+2. pulls external images (`postgres`, `valkey`, `coraza-spoa`, `vector`,
+   `varnish`, `cap`, and `busybox`),
+3. builds the local API, HAProxy/corex, frontend, MCP gateway, and MCP server
+   images with `--pull` so updated base-image layers are included,
+4. runs `docker compose up -d --remove-orphans`, and
+5. waits for `https://127.0.0.1:8000/health` and checks for unexpectedly
+   exited services.
+
+When `HA_ENABLED=true` in `.env`, the installer automatically uses both
+`docker-compose.yml` and `docker-compose.ha.yml`.
+
+### Docker Swarm behavior
+
+For `--target swarm`, run the installer on a Swarm manager. Swarm must already
+be initialized. The installer builds commit-tagged images for API,
+HAProxy/corex, frontend, Rust MCP gateway, and MCP server, then runs
+`docker stack deploy` with the matching `SWARM_*_IMAGE` values.
+
+For a multi-node Swarm, pass a registry so workers can pull those images:
+
+```bash
+sudo ./corex-install.sh install \
+  --target swarm \
+  --registry registry.example.com \
+  --stack-name corex
+```
+
+The installer refuses local-only images on multi-node Swarms unless
+`--allow-local-multi-node` is explicitly supplied. Registry credentials must
+already be available through `docker login`.
+
+### Updates, backups, and rollback cautions
+
+Every update creates a new release directory. If the build fails before
+deployment, the previous `current` release remains active. Re-running the same
+update is safe. Even when the source commit has not changed, the default update
+path still pulls external images and rebuilds local images with `--pull`; this
+is how mutable base-image security updates are picked up. Use `--no-cache` for
+a slower, more thorough rebuild of OS packages in image layers.
+
+Before an update, the installer copies `.env` and installer state to
+`backups/<timestamp>/`. When a local PostgreSQL container is present it also
+attempts a gzipped logical `pg_dump`. If the dump fails, the update aborts;
+use `--skip-backup` only when you have another current backup. Full `data/`
+backup remains an operator responsibility.
+
+Database migrations are forward-only. Retained release directories make source
+inspection and manual recovery easier, but they do not provide automatic
+rollback after a database migration has run. Restore the database backup as
+well if you need to return to an earlier version.
+
+### Installer options
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `--target compose\|swarm` | Deployment target | `compose` for new installs; saved target for updates |
+| `--path DIR` | Installation root | `/opt/corex_manager` |
+| `--ref REF` | Branch, tag, or commit to install | `main` |
+| `--stack-name NAME` | Swarm stack name | `corex` |
+| `--registry REGISTRY` | Registry prefix for Swarm images | local single-node images |
+| `--image-tag TAG` | Override Swarm image tag | short commit SHA |
+| `--keep-releases N` | Prior release trees to retain | `5` |
+| `--skip-build` | Redeploy staged source without rebuilding | disabled |
+| `--no-cache` | Disable Docker build cache | disabled |
+| `--skip-backup` | Skip pre-update backup | disabled |
+| `--skip-health-check` | Do not wait for API health | disabled |
+| `--no-deploy` | Stage files/env only; primarily for tests | disabled |
+
+`COREX_REF` and `COREX_INSTALL_DIR` can be used instead of `--ref` and
+`--path`. `COREX_COMMIT` and `COREX_ARCHIVE_URL` are advanced testing or
+air-gapped overrides and are not needed for normal installations.
+
+## Dependency update automation
+
+The repository uses self-hosted Renovate (`.github/workflows/renovate.yml` and
+`renovate.json`) to open dependency update pull requests. Coverage includes
+Python requirements, npm, Cargo, Dockerfiles, Docker Compose/Swarm image
+references, Helm image references, GitHub Actions, and repository-specific
+pins such as acme.sh, HAProxy Data Plane API, and Cap widget CDN versions.
+Updates are grouped by ecosystem, delayed by a minimum release age, and never
+auto-merged.
+
+CI in `.github/workflows/ci.yml` runs backend/frontend/Rust tests and checks,
+installer structural tests, compose validation, and Docker image builds. These
+checks should be required in the repository's branch protection rules before
+dependency PRs are merged.
+
+For CI to start automatically on Renovate-created PRs, create a PAT or GitHub
+App token with contents and pull-request write access and store it as the
+`RENOVATE_TOKEN` Actions secret. The workflow falls back to `GITHUB_TOKEN`,
+but PR checks then require manual approval. Also enable "Allow GitHub Actions
+to create and approve pull requests" in the repository or organization Actions
+settings. The workflow runs weekly and can also be started manually with
+`workflow_dispatch`.
+
 ## Deployment Targets
 
 | Target | Description |

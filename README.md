@@ -49,22 +49,45 @@ Varnish disk cache, Valkey, CAPTCHA) via Docker Compose.
 
 ## Quick Start (Docker Compose)
 
-Requirements: Docker with the Compose plugin.
+Requirements: a Linux Docker host with Docker and the Compose plugin.
+
+Download the installer, inspect it, and then run it. The installer creates the
+initial `.env` automatically, generates strong secrets, builds the containers,
+and starts the stack:
 
 ```bash
-cp .env.example .env
-# Edit .env — at minimum set SECRET_KEY and ADMIN_PASSWORD (see SECURITY.md)
-docker compose up --build -d
+curl -fsSL https://raw.githubusercontent.com/ne4u/corex_manager/main/install.sh -o corex-install.sh
+chmod +x corex-install.sh
+sudo ./corex-install.sh install --target compose
 ```
+
+To update an existing installation later, download the current installer again
+and run:
+
+```bash
+sudo ./corex-install.sh update
+```
+
+`upgrade` is an alias for `update`. If you omit the command entirely, the
+installer detects whether `/opt/corex_manager` already contains an installation
+and chooses install or update automatically:
+
+```bash
+sudo ./corex-install.sh
+```
+
+The default installation root is `/opt/corex_manager`. See [deploy.md](deploy.md)
+for Swarm installation, installer options, backups, and update behavior.
 
 - Web UI: [https://localhost:3443](https://localhost:3443)
 - API: [https://localhost:8000](https://localhost:8000)
 - CAPTCHA: [http://localhost:3001](http://localhost:3001)
 - Managed HAProxy: ports 80/443
 
-Log in with username `admin` and the password you set in `ADMIN_PASSWORD`.
-If `ADMIN_PASSWORD` is not set, a random password is generated on first boot
-and printed once in the API logs (`docker compose logs api | grep password`).
+Log in with username `admin`. If you did not provide `ADMIN_PASSWORD` before
+the first install, the installer writes a generated password to the root-only
+`/opt/corex_manager/initial-admin-password` file. Change it after first login
+and remove that file.
 
 ## Development Setup
 

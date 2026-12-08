@@ -1,0 +1,179 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "timezone": "UTC",
+  "schedule": [
+    "before 6am on Monday"
+  ],
+  "dependencyDashboard": {
+    "enabled": true
+  },
+  "labels": [
+    "dependencies"
+  ],
+  "automerge": false,
+  "minimumReleaseAge": "7 days",
+  "prConcurrentLimit": 8,
+  "prHourlyLimit": 2,
+  "separateMajorMinor": true,
+  "rangeStrategy": "auto",
+  "rebaseWhen": "conflicted",
+  "docker-compose": {
+    "managerFilePatterns": [
+      "/(^|/)(?:docker-)?compose[^/]*\\.ya?ml$/",
+      "/(^|/)docker-swarm\\.ya?ml$/"
+    ]
+  },
+  "packageRules": [
+    {
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "npm minor and patch dependencies"
+    },
+    {
+      "matchManagers": [
+        "pip_requirements"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "Python minor and patch dependencies"
+    },
+    {
+      "matchManagers": [
+        "cargo"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "Rust minor and patch dependencies"
+    },
+    {
+      "matchManagers": [
+        "dockerfile",
+        "docker-compose",
+        "helm-values"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "container image minor and patch updates"
+    }
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^backend\\/Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG ACME_SH_VERSION=(?<currentValue>[^\\s#]+)"
+      ],
+      "depNameTemplate": "acme.sh",
+      "packageNameTemplate": "acmesh-official/acme.sh",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^haproxy\\/Dockerfile$/"
+      ],
+      "matchStrings": [
+        "ARG DATAPLANEAPI_VERSION=(?<currentValue>[^\\s#]+)"
+      ],
+      "depNameTemplate": "haproxy-dataplaneapi",
+      "packageNameTemplate": "haproxytech/dataplaneapi",
+      "datasourceTemplate": "github-releases",
+      "versioningTemplate": "semver",
+      "extractVersionTemplate": "^v(?<version>.*)$"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/(^|/)docker-compose\\.ya?ml$/",
+        "/(^|/)docker-swarm\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "image:\\s*[\"']?\\$\\{VECTOR_IMAGE:-timberio/vector:(?<currentValue>[^}\"'\\s]+)\\}"
+      ],
+      "depNameTemplate": "vector",
+      "packageNameTemplate": "timberio/vector",
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^k8s\\/charts\\/corex-manager\\/templates\\/.*\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "image:\\s*[\"']?(?<packageName>[a-z0-9][a-z0-9./-]*[a-z0-9]):(?<currentValue>[a-z0-9][a-z0-9._-]*)[\"']?"
+      ],
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^k8s\\/charts\\/corex-manager\\/values\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "repository:\\s*timberio/vector\\s*\\n\\s*tag:\\s*(?<currentValue>[^\\s\"']+)"
+      ],
+      "depNameTemplate": "vector",
+      "packageNameTemplate": "timberio/vector",
+      "datasourceTemplate": "docker",
+      "versioningTemplate": "docker"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.github\\/workflows\\/ci\\.yml$/"
+      ],
+      "matchStrings": [
+        "--package renovate@(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "depNameTemplate": "renovate",
+      "packageNameTemplate": "renovate",
+      "datasourceTemplate": "npm",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.env\\.example$/"
+      ],
+      "matchStrings": [
+        "CAPTCHA_WIDGET_CDN_URL=https://cdn\\.jsdelivr\\.net/npm/@cap\\.js/widget@(?<currentValue>[^/\\s]+)/cap\\.min\\.js"
+      ],
+      "depNameTemplate": "@cap.js/widget",
+      "packageNameTemplate": "@cap.js/widget",
+      "datasourceTemplate": "npm",
+      "versioningTemplate": "semver"
+    },
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^\\.env\\.example$/"
+      ],
+      "matchStrings": [
+        "CAPTCHA_WIDGET_WASM_URL=https://cdn\\.jsdelivr\\.net/npm/@cap\\.js/wasm@(?<currentValue>[^/\\s]+)/browser/cap_wasm_bg\\.wasm"
+      ],
+      "depNameTemplate": "@cap.js/wasm",
+      "packageNameTemplate": "@cap.js/wasm",
+      "datasourceTemplate": "npm",
+      "versioningTemplate": "semver"
+    }
+  ]
+}

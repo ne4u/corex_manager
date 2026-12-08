@@ -1,0 +1,208 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+
+      - name: Compile Python sources
+        run: python -m compileall -q backend/app mcp-gateway mcp-server shared
+
+      - name: Run backend tests
+        run: pytest backend/tests/
+
+  frontend:
+    name: Frontend tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install dependencies
+        working-directory: frontend
+        run: npm ci
+
+      # The repository currently has non-zero pre-existing lint warnings. CI
+      # still gates on lint errors, while warnings remain visible in local runs.
+      - name: Lint
+        working-directory: frontend
+        run: npx eslint . --ext ts,tsx --report-unused-disable-directives --quiet
+
+      - name: Build
+        working-directory: frontend
+        run: npm run build
+
+      - name: Test
+        working-directory: frontend
+        run: npm test
+
+  rust:
+    name: Rust check (${{ matrix.workspace }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace:
+          - haproxy/api-armor
+          - haproxy/compression
+          - haproxy/geoip2
+          - haproxy/img_2_webp
+          - haproxy/req_fp
+          - haproxy/resp_transform
+          - mcp-gateway-rs
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.98.0
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: cargo check
+        working-directory: ${{ matrix.workspace }}
+        run: cargo check --locked --workspace
+
+  renovate-config:
+    name: Renovate config validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+
+      - name: Validate Renovate configuration
+        run: npx --yes --package renovate@45.23.2 -- renovate-config-validator --strict renovate.json
+
+  install-script:
+    name: Installer tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install ShellCheck
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends shellcheck
+
+      - name: Validate shell syntax
+        run: |
+          bash -n install.sh
+          bash -n scripts/test-install.sh
+          shellcheck install.sh scripts/test-install.sh
+
+      - name: Run structural installer tests
+        run: scripts/test-install.sh
+
+  compose-config:
+    name: Compose validation
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create validation env file
+        run: |
+          cp .env.example .env
+          sed -i \
+            -e 's/^SECRET_KEY=.*/SECRET_KEY=ci-validation-secret/' \
+            -e 's/^POSTGRES_PASSWORD=.*/POSTGRES_PASSWORD=ci-validation-secret/' \
+            -e 's/^DATAPLANE_API_PASSWORD=.*/DATAPLANE_API_PASSWORD=ci-validation-secret/' \
+            .env
+
+      - name: Validate Docker Compose configuration
+        run: docker compose -f docker-compose.yml config --quiet
+
+      - name: Validate Docker Compose HA configuration
+        run: docker compose -f docker-compose.yml -f docker-compose.ha.yml config --quiet
+
+      - name: Validate Docker Swarm stack file
+        run: docker compose -f docker-swarm.yml config --quiet
+
+  docker-build:
+    name: Docker build (${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: api
+            context: .
+            file: backend/Dockerfile
+          - name: frontend
+            context: frontend
+            file: Dockerfile
+          - name: corex
+            context: .
+            file: haproxy/Dockerfile
+          - name: mcp-gateway-rs
+            context: mcp-gateway-rs
+            file: Dockerfile
+          - name: mcp-server
+            context: .
+            file: mcp-server/Dockerfile
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build image
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          push: false
+          provenance: false
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}

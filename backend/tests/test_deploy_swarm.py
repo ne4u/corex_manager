@@ -52,7 +52,9 @@ class TestSwarmConstants:
 
     def test_swarm_full_redeploy_paths(self):
         assert "docker-swarm.yml" in deploy.SWARM_FULL_REDEPLOY_PATHS
-        assert ".env.example" in deploy.SWARM_FULL_REDEPLOY_PATHS
+        # .env.example changes are advisory-only for existing deployments:
+        # remote .env files are seeded once and then owned by the host.
+        assert ".env.example" not in deploy.SWARM_FULL_REDEPLOY_PATHS
 
     def test_swarm_optional_image_names(self):
         assert "mcp-gateway-rs" in deploy.SWARM_OPTIONAL_IMAGE_NAMES
