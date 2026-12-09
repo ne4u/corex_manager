@@ -137,7 +137,10 @@ def _stream_db_json_to_zip(
     Writes compact JSON (no indent) to minimize size and serialization time.
     """
     tables = list(Base.metadata.tables.values())
-    with zf.open("db.json", "w") as f:
+    # force_zip64: db.json can exceed the 4 GiB classic-ZIP entry limit on
+    # installs with large tables — reserve the ZIP64 field up front since the
+    # entry size isn't known until the stream closes.
+    with zf.open("db.json", "w", force_zip64=True) as f:
         f.write(b"{")
         first_table = True
         for table in tables:

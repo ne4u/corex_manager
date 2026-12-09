@@ -201,6 +201,26 @@ def test_export_returns_valid_zip(db):
     assert manifest["encrypted"] is False
 
 
+def test_export_db_json_uses_zip64(db, monkeypatch):
+    """db.json can exceed the 4 GiB classic-ZIP entry limit on installs with
+    large tables. The streaming zf.open() must pass force_zip64=True so the
+    local header reserves the 64-bit size field up front."""
+    original_open = zipfile.ZipFile.open
+    seen: dict[str, bool] = {}
+
+    def _spy(self, name, mode="r", pwd=None, *, force_zip64=False):
+        if name == "db.json" and "w" in mode:
+            seen["force_zip64"] = force_zip64
+        return original_open(self, name, mode, pwd, force_zip64=force_zip64)
+
+    monkeypatch.setattr(zipfile.ZipFile, "open", _spy)
+    archive = _export_to_bytes(db, include_secrets=True, include_metrics=False)
+    assert seen.get("force_zip64") is True
+    # Archive is still a valid, readable zip.
+    zf = zipfile.ZipFile(io.BytesIO(archive), "r")
+    assert "db.json" in zf.namelist()
+
+
 def test_export_roundtrip_restores_db(db):
     backend = make_backend(db, name="web")
     make_server(db, backend.id, name="s1", address="10.0.0.1")
