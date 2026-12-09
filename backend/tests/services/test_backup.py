@@ -343,3 +343,62 @@ def test_restore_replaces_config(db):
     assert db.query(Backend).count() == 1
     assert db.query(Backend).filter(Backend.name == "web1").first() is not None
     assert db.query(Backend).filter(Backend.name == "web2").first() is None
+
+
+def test_restore_clears_dependent_rows_not_in_snapshot(db):
+    """Regression: a no-metrics archive must restore cleanly when metrics-gated
+    tables hold FKs into snapshot tables. On Postgres, audit_events rows
+    referencing users caused DELETE FROM users to fail with a
+    ForeignKeyViolation. Dependent non-snapshot tables are emptied because
+    their rows would dangle after the restore."""
+    from app.models.models import AuditEvent
+
+    db.add(User(username="admin", hashed_password="x", role="admin", is_admin=True))
+    db.commit()
+    archive = _export_to_bytes(db, include_secrets=True, include_metrics=False)
+
+    # Post-export activity the archive does not capture.
+    uid = db.query(User.id).filter_by(username="admin").scalar()
+    db.add(AuditEvent(user_id=uid, username="admin", action="login", method="POST", path="/api/v1/auth/login"))
+    db.commit()
+
+    result = restore_export(db, archive, apply_config=False)
+    assert result["status"] == "ok"
+    assert db.query(AuditEvent).count() == 0
+    assert db.query(User).filter_by(username="admin").first() is not None
+
+
+def test_restore_clears_waf_rule_versions_not_in_snapshot(db):
+    """waf_rule_versions -> waf_rules is another metrics-gated FK chain that
+    must not block restoring a no-metrics archive."""
+    from app.models.waf import WafRule, WafRuleVersion
+
+    rule = WafRule(name="r1")
+    db.add(rule)
+    db.commit()
+    archive = _export_to_bytes(db, include_secrets=True, include_metrics=False)
+
+    db.add(WafRuleVersion(waf_rule_id=rule.id, version="v1", snapshot={}))
+    db.commit()
+
+    result = restore_export(db, archive, apply_config=False)
+    assert result["status"] == "ok"
+    assert db.query(WafRuleVersion).count() == 0
+    assert db.query(WafRule).filter_by(name="r1").first() is not None
+
+
+def test_restore_preserves_non_snapshot_tables_without_fks(db):
+    """Runtime tables with no FKs into the snapshot (e.g. metric_snapshots)
+    keep their rows across a restore — they are telemetry, not config."""
+    from app.models.models import MetricSnapshot
+
+    db.add(MetricSnapshot(process_info={}, stats=[]))
+    db.commit()
+    archive = _export_to_bytes(db, include_secrets=True, include_metrics=False)
+
+    db.add(MetricSnapshot(process_info={}, stats=[{"x": 1}]))
+    db.commit()
+
+    result = restore_export(db, archive, apply_config=False)
+    assert result["status"] == "ok"
+    assert db.query(MetricSnapshot).count() == 2

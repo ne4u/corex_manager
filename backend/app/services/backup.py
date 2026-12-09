@@ -184,11 +184,31 @@ def _restore_db_from_snapshot(db: Session, snapshot: dict[str, list[dict[str, An
     inserts rows in dependency order. Returns the number of tables restored.
     """
     sorted_tables = list(Base.metadata.sorted_tables)
-    # Delete in reverse dependency order — only tables present in the snapshot.
+    snapshot_names = set(snapshot)
+
+    # Tables absent from the snapshot can still hold foreign keys into it
+    # (e.g. audit_events -> users when metrics weren't exported). Their rows
+    # would block the delete pass on Postgres and dangle after the restore,
+    # so they are cleared too — transitively, in case such a table is itself
+    # referenced by another non-snapshot table.
+    stale_dependents: set[str] = set()
+    changed = True
+    while changed:
+        changed = False
+        for table in sorted_tables:
+            if table.name in snapshot_names or table.name in stale_dependents:
+                continue
+            if any(
+                fk.column.table.name in snapshot_names or fk.column.table.name in stale_dependents
+                for fk in table.foreign_keys
+            ):
+                stale_dependents.add(table.name)
+                changed = True
+
+    # Delete in reverse dependency order.
     for table in reversed(sorted_tables):
-        if table.name not in snapshot:
-            continue
-        db.execute(table.delete())
+        if table.name in snapshot_names or table.name in stale_dependents:
+            db.execute(table.delete())
 
     # Insert in dependency order.
     count = 0
