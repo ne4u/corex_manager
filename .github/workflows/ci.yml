@@ -219,6 +219,117 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.name }}
           cache-to: type=gha,mode=max,scope=${{ matrix.name }}
 
+  compose-smoke:
+    name: Compose runtime smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    needs:
+      - container-changes
+      - docker-build
+    # Runs on Renovate PRs, main pushes, and manual runs only — it is too
+    # expensive for ordinary PRs. docker-build may be legitimately skipped by
+    # the selective matrix (e.g. external-image-only dependency bumps), so the
+    # job builds/loads all five images itself from the shared cache scopes.
+    if: >-
+      !cancelled() &&
+      (github.event_name != 'pull_request' || startsWith(github.head_ref, 'renovate/')) &&
+      needs.container-changes.result == 'success' &&
+      (needs.docker-build.result == 'success' || needs.docker-build.result == 'skipped')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # Single-arch only: native linux/amd64 (no QEMU, no platforms input).
+      # `load: true` cannot produce multi-arch images anyway; multi-arch
+      # builds stay exclusive to publish-images.yml.
+      - name: Build and load api image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: backend/Dockerfile
+          tags: ghcr.io/ne4u/corex-api:ci-smoke
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=api
+
+      - name: Build and load frontend image
+        uses: docker/build-push-action@v5
+        with:
+          context: frontend
+          file: frontend/Dockerfile
+          tags: ghcr.io/ne4u/corex-frontend:ci-smoke
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=frontend
+
+      - name: Build and load corex image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: haproxy/Dockerfile
+          tags: ghcr.io/ne4u/corex-haproxy:ci-smoke
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=corex
+
+      - name: Build and load mcp-gateway-rs image
+        uses: docker/build-push-action@v5
+        with:
+          context: mcp-gateway-rs
+          file: mcp-gateway-rs/Dockerfile
+          tags: ghcr.io/ne4u/corex-mcp-gateway-rs:ci-smoke
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=mcp-gateway-rs
+
+      - name: Build and load mcp-server image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: mcp-server/Dockerfile
+          tags: ghcr.io/ne4u/corex-mcp-server:ci-smoke
+          load: true
+          provenance: false
+          cache-from: type=gha,scope=mcp-server
+
+      # Throwaway CI-only secrets. VALKEY_PASSWORD is deliberately left empty:
+      # the stock compose file hardcodes cap's REDIS_URL without credentials,
+      # so requiring Valkey auth would break cap for reasons unrelated to the
+      # dependency under test. Generated values are never printed.
+      - name: Create smoke-test env file
+        run: |
+          cp .env.example .env
+          python3 - <<'PY'
+          import secrets
+          from pathlib import Path
+
+          env_path = Path(".env")
+          values = {
+              "SECRET_KEY": secrets.token_urlsafe(32),
+              "POSTGRES_PASSWORD": secrets.token_urlsafe(32),
+              "DATAPLANE_API_PASSWORD": secrets.token_urlsafe(32),
+              "ADMIN_PASSWORD": secrets.token_urlsafe(24),
+              "CAP_ADMIN_KEY": secrets.token_urlsafe(32),
+              "MCP_SECRETS_KEY": secrets.token_urlsafe(32),
+              "MCP_SERVICE_TOKEN": secrets.token_urlsafe(32),
+              "VARNISH_STORAGE_SIZE": "256m",
+          }
+          out = []
+          for line in env_path.read_text().splitlines():
+              key, sep, _ = line.partition("=")
+              if sep and not line.startswith("#") and key in values:
+                  line = f"{key}={values[key]}"
+              out.append(line)
+          env_path.write_text("\n".join(out) + "\n")
+          print("Generated throwaway CI .env (values not printed).")
+          PY
+
+      - name: Run Compose runtime smoke test
+        run: python3 scripts/ci_compose_smoke.py
+
   ci-complete:
     name: CI complete
     runs-on: ubuntu-latest
@@ -231,11 +342,13 @@ jobs:
       - install-script
       - compose-config
       - docker-build
+      - compose-smoke
     if: always()
     steps:
       - name: Verify all required jobs succeeded
         env:
           NEEDS_JSON: ${{ toJson(needs) }}
+          SMOKE_REQUIRED: ${{ github.event_name != 'pull_request' || startsWith(github.head_ref, 'renovate/') }}
         run: |
           python3 - <<'PY'
           import json
@@ -245,11 +358,12 @@ jobs:
           needs = json.loads(os.environ["NEEDS_JSON"])
           container_outputs = needs.get("container-changes", {}).get("outputs", {})
           containers_impacted = container_outputs.get("any") == "true"
+          smoke_required = os.environ.get("SMOKE_REQUIRED", "").lower() == "true"
 
           failed = {
               name: data["result"]
               for name, data in sorted(needs.items())
-              if name != "docker-build" and data["result"] != "success"
+              if name not in ("docker-build", "compose-smoke") and data["result"] != "success"
           }
 
           docker_result = needs.get("docker-build", {}).get("result", "missing")
@@ -259,6 +373,14 @@ jobs:
               print("Docker builds intentionally skipped: no container image inputs changed.")
           else:
               failed["docker-build"] = docker_result
+
+          smoke_result = needs.get("compose-smoke", {}).get("result", "missing")
+          if smoke_result == "success":
+              pass
+          elif smoke_result == "skipped" and not smoke_required:
+              print("Compose smoke intentionally skipped: not a Renovate PR/main/manual run.")
+          else:
+              failed["compose-smoke"] = smoke_result
 
           if failed:
               print("Required CI jobs did not succeed:")

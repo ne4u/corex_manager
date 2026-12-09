@@ -124,9 +124,10 @@ YAML
         setsid sh -c '/usr/local/bin/dataplaneapi \
             --host=0.0.0.0 \
             --port=5555 \
+            --tls-port=5555 \
             --scheme=https \
-            --tls-cert-file='"$DP_CERT"' \
-            --tls-key-file='"$DP_KEY"' \
+            --tls-certificate='"$DP_CERT"' \
+            --tls-key='"$DP_KEY"' \
             --config-file=/app/data/haproxy.cfg \
             --haproxy-bin=/usr/local/sbin/haproxy \
             --master-runtime=/var/run/haproxy-master.sock \

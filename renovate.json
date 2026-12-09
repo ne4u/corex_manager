@@ -34,6 +34,13 @@
       "enabled": false
     },
     {
+      "matchIsBreaking": true,
+      "dependencyDashboardApproval": true,
+      "prBodyNotes": [
+        "**Potentially breaking update.** Renovate classifies this update as breaking based on versioning rules (a major bump, or a `0.x` minor bump in ecosystems like Cargo). This is only a review heuristic — the authoritative breakage signal for this repository is the `CI complete` check, which includes the Docker Compose runtime smoke test on Renovate PRs. Do not merge unless `CI complete` is green."
+      ]
+    },
+    {
       "matchManagers": [
         "npm"
       ],
@@ -41,6 +48,7 @@
         "minor",
         "patch"
       ],
+      "matchIsBreaking": false,
       "groupName": "npm minor and patch dependencies"
     },
     {
@@ -51,6 +59,7 @@
         "minor",
         "patch"
       ],
+      "matchIsBreaking": false,
       "groupName": "Python minor and patch dependencies"
     },
     {
@@ -61,6 +70,7 @@
         "minor",
         "patch"
       ],
+      "matchIsBreaking": false,
       "groupName": "Rust minor and patch dependencies"
     },
     {
@@ -73,6 +83,7 @@
         "minor",
         "patch"
       ],
+      "matchIsBreaking": false,
       "groupName": "container image minor and patch updates"
     }
   ],
