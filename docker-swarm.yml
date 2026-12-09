@@ -98,7 +98,7 @@ services:
       - VECTOR_SECRETS_KEY=${VECTOR_SECRETS_KEY:-}
       - VECTOR_CONTAINER_NAME=vector
     healthcheck:
-      test: ["CMD-SHELL", "curl -sk https://localhost:8000/health | grep -q ok || exit 1"]
+      test: ["CMD-SHELL", "curl -sk https://localhost:8000/api/v1/health | grep -q ok || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10

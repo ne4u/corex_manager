@@ -127,7 +127,7 @@ For `--target compose` the installer:
    building the API, HAProxy/corex, frontend, MCP gateway, and MCP server
    images locally with `--pull`,
 5. runs `docker compose up -d --remove-orphans`, and
-6. waits for `https://127.0.0.1:8000/health` and checks for unexpectedly
+6. waits for `https://127.0.0.1:8000/api/v1/health` and checks for unexpectedly
    exited services.
 
 Because the compose services carry both `image:` and `build:` in

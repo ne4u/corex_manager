@@ -885,7 +885,7 @@ wait_for_api_health() {
         return 0
     }
 
-    local url="https://127.0.0.1:8000/health" attempt=0
+    local url="https://127.0.0.1:8000/api/v1/health" attempt=0
     log "Waiting for API health endpoint..."
     while [ "$attempt" -lt 45 ]; do
         if curl -kfsS --max-time 3 "$url" >/dev/null 2>&1; then

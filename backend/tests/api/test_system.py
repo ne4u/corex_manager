@@ -1,6 +1,12 @@
 from unittest.mock import MagicMock
 
 
+def test_health(client):
+    res = client.get("/api/v1/health")
+    assert res.status_code == 200
+    assert res.json() == {"status": "ok"}
+
+
 def _mock_runtime(monkeypatch, logs_return_value):
     """Patch get_runtime() to return a fake runtime with the given logs.
 

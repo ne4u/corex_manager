@@ -277,6 +277,31 @@ esac
 exit 0
 SHIM
     chmod +x "$shim_dir/docker"
+
+    # Log curl invocations and simulate a healthy local API. Non-health curl
+    # calls (notably the file:// source-archive download) delegate to the real
+    # curl binary captured by run_installer_with_shim before PATH is shimmed.
+    cat >"$shim_dir/curl" <<'SHIM'
+#!/usr/bin/env bash
+curl_log="${DOCKER_SHIM_LOG:?DOCKER_SHIM_LOG is not set}.curl"
+{
+    printf 'curl'
+    printf ' %s' "$@"
+    printf '\n'
+} >>"$curl_log"
+
+for arg in "$@"; do
+    case "$arg" in
+        https://127.0.0.1:8000/*)
+            printf '{"status":"ok"}\n'
+            exit 0
+            ;;
+    esac
+done
+
+exec "${COREX_REAL_CURL:?COREX_REAL_CURL is not set}" "$@"
+SHIM
+    chmod +x "$shim_dir/curl"
 }
 
 # Run install.sh as a child process with the shimmed PATH and fixture env.
@@ -284,13 +309,15 @@ SHIM
 run_installer_with_shim() {
     local shim_dir="$1" shim_log="$2" manifest_ok="$3"
     shift 3
-    local saved_path="$PATH" rc
+    local saved_path="$PATH" rc real_curl
+    real_curl=$(command -v curl) || fail "curl is required for installer shim tests"
+    export COREX_REAL_CURL="$real_curl"
     export PATH="$shim_dir:$PATH"
     export DOCKER_SHIM_LOG="$shim_log" DOCKER_SHIM_MANIFEST_OK="$manifest_ok"
     env COREX_COMMIT="${COMMIT_OVERRIDE:-$TEST_COMMIT}" COREX_ARCHIVE_URL="file://$ARCHIVE" \
         "$REPO_ROOT/install.sh" "$@" && rc=0 || rc=$?
     export PATH="$saved_path"
-    unset DOCKER_SHIM_LOG DOCKER_SHIM_MANIFEST_OK
+    unset DOCKER_SHIM_LOG DOCKER_SHIM_MANIFEST_OK COREX_REAL_CURL
     return "$rc"
 }
 
@@ -322,6 +349,36 @@ test_prebuilt_pulls_instead_of_building() {
     if grep -q -E '^docker compose .* build' "$shim_log"; then
         fail "compose build ran even though prebuilt images were available"
     fi
+}
+
+test_health_check_uses_versioned_api_endpoint() {
+    local install_dir="$TMP_ROOT/install-health-check" shim_dir="$TMP_ROOT/shim-health-check" \
+        shim_log="$TMP_ROOT/shim-health-check.log" run_log="$TMP_ROOT/health-check-install.log" \
+        curl_log rc
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    # Deliberately do not pass --skip-health-check: the curl shim simulates the
+    # API and records the exact URL the installer probes.
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        install --path "$install_dir" --target compose \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "health-check install run failed"
+    fi
+
+    curl_log="$shim_log.curl"
+    assert_file "$curl_log"
+    grep -q 'https://127\.0\.0\.1:8000/api/v1/health' "$curl_log" \
+        || fail "installer did not probe the versioned API health endpoint"
+    if grep -q 'https://127\.0\.0\.1:8000/health' "$curl_log"; then
+        fail "installer probed the nonexistent unversioned /health endpoint"
+    fi
+    grep -q 'API is healthy\.' "$run_log" \
+        || fail "installer did not report a successful API health check"
 }
 
 test_missing_prebuilt_falls_back_to_build() {
@@ -436,6 +493,7 @@ test_upgrade_alias
 test_missing_requirement_reports_os_package_command
 test_legacy_env_migration
 test_prebuilt_pulls_instead_of_building
+test_health_check_uses_versioned_api_endpoint
 test_missing_prebuilt_falls_back_to_build
 test_build_local_forces_build
 test_swarm_prebuilt_deploys_ghcr_refs
