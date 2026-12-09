@@ -1238,13 +1238,18 @@ def generate_global_section(
     # any lua-load/lua-load-per-thread directive (HAProxy 3.1+).
     # Gated by the ja4_enabled setting (toggled via Global Options GUI).
     #
-    # ja4.lua, acme.lua and risk_score.lua are stateless, so they are loaded
-    # with lua-load-per-thread: each worker thread gets its own Lua state and
-    # runs the actions/fetches without taking the global Lua lock that a plain
-    # `lua-load` (single shared state) imposes on every thread.
+    # ja4.lua, acme.lua and risk_score.lua are stateless, but they are loaded
+    # with plain `lua-load` (single shared state): loading them with
+    # `lua-load-per-thread` broke generated-config validation in the live
+    # stack — `haproxy -c` inside the running container failed with
+    # "unknown fetch method 'lua.ja4_fp'" even though equivalent configs
+    # validated fine in a one-shot container. The shared state imposes a
+    # global Lua lock per fetch/action call, which is the acceptable price
+    # for correctness here. The Rust cdylib modules still require
+    # lua-load-per-thread via the combined modules.lua loader above.
     if ja4_enabled:
         lines.append("    tune.ssl.capture-buffer-size 336")
-        lines.append("    lua-load-per-thread /etc/haproxy/ja4.lua")
+        lines.append("    lua-load /etc/haproxy/ja4.lua")
 
     # HTTP request fingerprint is now a Rust cdylib module (haproxy-req-fp),
     # loaded via the combined modules.lua loader above when req_fp_enabled and
@@ -1255,7 +1260,7 @@ def generate_global_section(
     # ACME HTTP-01 challenge file server (reads from shared webroot volume).
     # Always loaded; the lua.acme_challenge_file fetch is invoked per-frontend
     # only for exact /.well-known/acme-challenge/<token> paths.
-    lines.append("    lua-load-per-thread /etc/haproxy/acme.lua")
+    lines.append("    lua-load /etc/haproxy/acme.lua")
 
     # Risk Scoring engine: pure-Lua script providing risk_capture + risk_compute
     # actions. Loaded when req_fp is enabled (risk_capture reads txn.req_fp.*
@@ -1264,7 +1269,7 @@ def generate_global_section(
     # per-ruleset vars to "0"). The rules data file is read once per Lua state
     # at load time; every apply reloads HAProxy, which re-creates the states.
     if req_fp_enabled:
-        lines.append("    lua-load-per-thread /etc/haproxy/risk_score.lua")
+        lines.append("    lua-load /etc/haproxy/risk_score.lua")
 
     # Captcha context store: stores challenge rule context in Valkey (server-side)
     # and returns an opaque token. Loaded when any challenge-action rule exists.

@@ -187,12 +187,12 @@ def test_emit_security_rules_disabled_skipped(db):
 def test_generate_global_section_lua_load():
     """Global section should include JA4 Lua prerequisites before lua-load."""
     cfg = haproxy.generate_global_section()
-    assert "lua-load-per-thread /etc/haproxy/ja4.lua" in cfg
+    assert "lua-load /etc/haproxy/ja4.lua" in cfg
     assert "tune.lua.bool-sample-conversion normal" in cfg
     assert "tune.ssl.capture-buffer-size 336" in cfg
     # tune settings must come before lua-load
-    assert cfg.index("tune.lua.bool-sample-conversion") < cfg.index("lua-load-per-thread /etc/haproxy/ja4.lua")
-    assert cfg.index("tune.ssl.capture-buffer-size") < cfg.index("lua-load-per-thread /etc/haproxy/ja4.lua")
+    assert cfg.index("tune.lua.bool-sample-conversion") < cfg.index("lua-load /etc/haproxy/ja4.lua")
+    assert cfg.index("tune.ssl.capture-buffer-size") < cfg.index("lua-load /etc/haproxy/ja4.lua")
     # req_fp is now a Rust cdylib loaded via the combined modules.lua loader
     # (only when req_fp_enabled). The standalone lua-load line is removed.
     assert "lua-load /etc/haproxy/req_fp.lua" not in cfg
@@ -448,14 +448,23 @@ def test_generate_global_section_no_auto_bufsize_when_disabled():
     assert "tune.bufsize" not in cfg
 
 
-def test_generate_global_section_stateless_lua_scripts_per_thread():
-    """Stateless Lua scripts use lua-load-per-thread (no shared-state Lua lock)."""
+def test_generate_global_section_stateless_lua_scripts_shared_state():
+    """Stateless Lua scripts use plain lua-load.
+
+    They were switched to lua-load-per-thread for performance, but per-thread
+    loading broke generated-config validation in the live stack (haproxy -c
+    inside the running container fails with "unknown fetch method
+    'lua.ja4_fp'"). Plain lua-load uses a shared Lua state with a global lock
+    — slightly slower, but correct. The Rust cdylib modules remain
+    per-thread via the combined modules.lua loader.
+    """
     cfg = haproxy.generate_global_section(ja4_enabled=True, req_fp_enabled=True)
-    assert "lua-load-per-thread /etc/haproxy/ja4.lua" in cfg
-    assert "lua-load-per-thread /etc/haproxy/acme.lua" in cfg
-    assert "lua-load /etc/haproxy/ja4.lua" not in cfg
-    assert "lua-load /etc/haproxy/acme.lua" not in cfg
-    assert "lua-load-per-thread /etc/haproxy/risk_score.lua" in cfg
+    assert "lua-load /etc/haproxy/ja4.lua" in cfg
+    assert "lua-load /etc/haproxy/acme.lua" in cfg
+    assert "lua-load /etc/haproxy/risk_score.lua" in cfg
+    assert "lua-load-per-thread /etc/haproxy/ja4.lua" not in cfg
+    assert "lua-load-per-thread /etc/haproxy/acme.lua" not in cfg
+    assert "lua-load-per-thread /etc/haproxy/risk_score.lua" not in cfg
 
 
 def test_generate_config_with_security_rule(db):
@@ -518,7 +527,7 @@ def test_generate_config_lua_load_in_global(db):
     make_listener(db, backend=backend)
     make_server(db, backend.id)
     cfg = haproxy.generate_config(db)
-    assert "lua-load-per-thread /etc/haproxy/ja4.lua" in cfg
+    assert "lua-load /etc/haproxy/ja4.lua" in cfg
     # req_fp is now a Rust cdylib loaded via combined modules.lua loader
     # (only when req_fp_enabled). The standalone lua-load line is removed.
     assert "lua-load /etc/haproxy/req_fp.lua" not in cfg
