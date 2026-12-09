@@ -42,3 +42,36 @@ def test_reload_reports_error_when_config_fetch_fails(monkeypatch):
     result = dataplane.reload_haproxy()
     assert result["status"] == "error"
     assert "Data Plane API reload failed" in result["message"]
+
+
+def test_haproxy_reload_holds_config_write_lock_during_dataplane_reload(monkeypatch):
+    import fcntl
+    import os
+
+    from app.services import haproxy
+
+    lock_path = os.path.join(
+        os.path.dirname(os.path.abspath(haproxy.settings.HAPROXY_CONFIG_PATH)), ".config_write.lock"
+    )
+    lock_held = []
+
+    def fake_dataplane_reload():
+        with open(lock_path, "w") as f:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                lock_held.append(True)
+            else:
+                fcntl.flock(f, fcntl.LOCK_UN)
+                lock_held.append(False)
+        return {"status": "error", "message": "stop here"}
+
+    monkeypatch.setattr(haproxy, "validate_config", lambda: (True, ""))
+    monkeypatch.setattr(haproxy.settings, "DATAPLANE_API_ENABLED", True)
+    monkeypatch.setattr(haproxy.dataplane, "reload_haproxy", fake_dataplane_reload)
+    monkeypatch.setattr(haproxy, "_socket_reload", lambda: {"status": "error", "message": "no socket"})
+
+    result = haproxy.reload_haproxy()
+
+    assert result["status"] == "error"
+    assert lock_held == [True]

@@ -5507,7 +5507,10 @@ def reload_haproxy() -> dict:
     if settings.DATAPLANE_API_ENABLED:
         print("[RELOAD] step 2 — dataplane.reload_haproxy", flush=True)
         logger.info("reload_haproxy: step 2 — dataplane.reload_haproxy")
-        dp_result = dataplane.reload_haproxy()
+        # dataplane.reload_haproxy re-posts the live config it just read; hold the
+        # write lock so a concurrent write_config cannot land between the read and the post.
+        with _config_write_lock():
+            dp_result = dataplane.reload_haproxy()
         if dp_result.get("status") == "ok":
             logger.info("reload_haproxy: dataplane reload ok")
             result = dp_result
