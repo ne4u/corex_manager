@@ -243,10 +243,35 @@ pins such as acme.sh, HAProxy Data Plane API, and Cap widget CDN versions.
 Updates are grouped by ecosystem, delayed by a minimum release age, and never
 auto-merged.
 
+Updates Renovate classifies as breaking (major bumps, and `0.x` minor bumps in
+ecosystems such as Cargo) are held in the Dependency Dashboard issue until a
+maintainer approves them there, and their PRs carry a note explaining the
+classification. This classification is only a review heuristic — it is not
+proof of breakage. The authoritative project-specific breakage signal is CI.
+
 CI in `.github/workflows/ci.yml` runs backend/frontend/Rust tests and checks,
-installer structural tests, compose validation, and Docker image builds. These
-checks should be required in the repository's branch protection rules before
-dependency PRs are merged.
+installer structural tests, compose validation, and Docker image builds. On
+Renovate PRs, main pushes, and manual runs it additionally runs a **Compose
+runtime smoke test** (`compose-smoke` job, orchestrated by
+`scripts/ci_compose_smoke.py`): the full stack is built as single-arch
+`linux/amd64` images, started in isolation with throwaway CI-only secrets, and
+verified end to end — service startup and healthchecks, API/frontend/HAProxy
+stats/Data Plane/MCP endpoints, authenticated system and WAF health, a real
+generated-config apply (migrations, `haproxy -c` validation, Data Plane
+reload, Coraza/Vector config generation, ja4/acme/risk-score Lua loading),
+and live traffic proxied through HAProxy. All of these are aggregated into
+the single `CI complete` check, which is the only status branch protection
+needs to
+require before dependency PRs are merged.
+
+Known smoke-test coverage limits: GeoIP database loading requires a MaxMind
+license key and is not exercised; CAPTCHA widget CDN URLs are not fetched;
+`mcp-gateway-rs` starts unconfigured (`configured=false` is expected); Valkey
+runs without a password because the stock compose file hardcodes cap's
+`REDIS_URL` without credentials; and the optional Rust Lua modules (req_fp,
+compression, resp_transform, img_2_webp, api_armor) are not enabled because
+enabling them currently breaks generated-config validation on main — a
+pre-existing issue independent of any dependency update.
 
 For CI to start automatically on Renovate-created PRs, create a PAT or GitHub
 App token with contents and pull-request write access and store it as the
