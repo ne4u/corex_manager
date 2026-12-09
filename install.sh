@@ -625,6 +625,7 @@ perform_backup() {
                 require_cmd gzip
                 dump_file="$backup_dir/postgres.sql.gz"
                 log "Creating PostgreSQL backup at $dump_file..."
+                # shellcheck disable=SC2016
                 if ! compose_env "$project_dir" exec -T postgres sh -c 'pg_dump -U "$POSTGRES_USER" "$POSTGRES_DB"' | gzip >"$dump_file"; then
                     die "PostgreSQL backup failed; rerun with --skip-backup to update anyway"
                 fi
