@@ -143,13 +143,23 @@ def reload_haproxy(
 ) -> dict[str, Any]:
     """Trigger HAProxy reload through the Data Plane API.
 
+    The Data Plane API has no endpoint that only reloads (``/services/haproxy/reloads``
+    is read-only), so this re-posts the current raw configuration with
+    ``force_reload=true``, which reloads immediately instead of after reload-delay.
+
     When ``base_url`` is provided, reloads that specific instance (HA mode).
     """
     if not _enabled():
         return {"status": "ok", "message": "Data Plane API is disabled"}
     try:
         with _client(base_url, user, password) as c:
-            r = c.post("/services/haproxy/reloads?force_reload=true")
+            current = c.get("/services/haproxy/configuration/raw")
+            current.raise_for_status()
+            r = c.post(
+                "/services/haproxy/configuration/raw?skip_version=true&force_reload=true",
+                content=current.json()["data"],
+                headers={"Content-Type": "text/plain"},
+            )
             r.raise_for_status()
             reload_id = r.headers.get("Reload-Id") or r.headers.get("Reload-ID")
             body = None
