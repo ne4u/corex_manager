@@ -295,10 +295,9 @@ jobs:
           provenance: false
           cache-from: type=gha,scope=mcp-server
 
-      # Throwaway CI-only secrets. VALKEY_PASSWORD is deliberately left empty:
-      # the stock compose file hardcodes cap's REDIS_URL without credentials,
-      # so requiring Valkey auth would break cap for reasons unrelated to the
-      # dependency under test. Generated values are never printed.
+      # Throwaway CI-only secrets, including Valkey authentication so the
+      # smoke test exercises the same authenticated path a fresh installer
+      # creates. Generated values are never printed.
       - name: Create smoke-test env file
         run: |
           cp .env.example .env
@@ -310,6 +309,7 @@ jobs:
           values = {
               "SECRET_KEY": secrets.token_urlsafe(32),
               "POSTGRES_PASSWORD": secrets.token_urlsafe(32),
+              "VALKEY_PASSWORD": secrets.token_hex(32),
               "DATAPLANE_API_PASSWORD": secrets.token_urlsafe(32),
               "ADMIN_PASSWORD": secrets.token_urlsafe(24),
               "CAP_ADMIN_KEY": secrets.token_urlsafe(32),

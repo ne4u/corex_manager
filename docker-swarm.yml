@@ -361,7 +361,7 @@ services:
       - "3001:3000"
     environment:
       - ADMIN_KEY=${CAP_ADMIN_KEY:-}
-      - REDIS_URL=redis://valkey:6379
+      - VALKEY_URL=${CAP_VALKEY_URL:-redis://${VALKEY_PASSWORD:+:${VALKEY_PASSWORD}@}valkey:6379}
     deploy:
       replicas: 1
       update_config:

@@ -35,6 +35,7 @@ SKIP_BACKUP=0
 SKIP_HEALTH_CHECK=0
 NO_DEPLOY=0
 ALLOW_LOCAL_MULTI_NODE=0
+ASSUME_YES=0
 
 log() {
     printf '%s\n' "$*"
@@ -54,13 +55,14 @@ usage() {
 coreX Manager installer/updater
 
 Usage:
-  ./corex-install.sh [install|update|upgrade|status] [options]
+  ./corex-install.sh [install|update|upgrade|status|uninstall] [options]
 
 Commands:
   install   Install a new environment (default when none exists)
   update    Update an existing environment (default when one exists)
   upgrade   Alias for update
   status    Show installer state and deployment status
+  uninstall Remove the deployment, persistent data, and installation root
 
 Options:
   --target compose|swarm   Deployment target (default: compose; updates reuse state)
@@ -77,6 +79,7 @@ Options:
   --skip-health-check      Do not wait for the API health endpoint
   --no-deploy              Stage files and environment only; do not run Docker commands
   --allow-local-multi-node Allow local images in a multi-node Swarm (not recommended)
+  --yes                    Skip the uninstall confirmation prompt (destructive)
   -h, --help               Show this help
 
 Environment overrides:
@@ -97,6 +100,8 @@ Examples:
   sudo ./corex-install.sh install --target swarm --registry registry.example.com
   sudo ./corex-install.sh update
   sudo ./corex-install.sh upgrade --no-cache
+  sudo ./corex-install.sh uninstall
+  sudo ./corex-install.sh uninstall --yes
 EOF
 }
 
@@ -547,9 +552,8 @@ create_or_update_env() {
     warn_insecure_defaults
 }
 
-normalize_data_dir() {
-    local env_file="$INSTALL_DIR/.env" current target
-    current=$(env_get DATA_DIR "$env_file")
+resolve_data_dir_path() {
+    local current="$1" target
 
     if [ -z "$current" ]; then
         target="$INSTALL_DIR/data"
@@ -564,6 +568,13 @@ normalize_data_dir() {
     # Remove duplicate slashes and any trailing slash except for root.
     target=$(printf '%s' "$target" | sed 's#//*#/#g; s#/$##')
     [ -n "$target" ] || target="/"
+    printf '%s' "$target"
+}
+
+normalize_data_dir() {
+    local env_file="$INSTALL_DIR/.env" current target
+    current=$(env_get DATA_DIR "$env_file")
+    target=$(resolve_data_dir_path "$current")
 
     if [ "$current" != "$target" ]; then
         set_env DATA_DIR "$target" "$env_file"
@@ -879,6 +890,224 @@ EOF
     warn "not all Swarm services converged within 60s; inspect 'docker stack services $STACK_NAME'"
 }
 
+canonicalize_absolute_path() {
+    local path="$1" rest part result=""
+    local -a parts=()
+
+    case "$path" in
+        /*) ;;
+        *) die "internal error: path is not absolute: $path" ;;
+    esac
+
+    rest="${path#/}"
+    while [ -n "$rest" ]; do
+        part="${rest%%/*}"
+        if [ "$part" = "$rest" ]; then
+            rest=""
+        else
+            rest="${rest#*/}"
+        fi
+
+        case "$part" in
+            ""|.) ;;
+            ..)
+                if [ "${#parts[@]}" -gt 0 ]; then
+                    unset "parts[$((${#parts[@]} - 1))]"
+                fi
+                ;;
+            *) parts+=("$part") ;;
+        esac
+    done
+
+    if [ "${#parts[@]}" -gt 0 ]; then
+        for part in "${parts[@]}"; do
+            result="$result/$part"
+        done
+    fi
+    printf '%s' "${result:-/}"
+}
+
+path_is_within() {
+    local child="$1" parent="$2"
+    [ "$child" = "$parent" ] && return 0
+    case "$child" in
+        "$parent"/*) return 0 ;;
+    esac
+    return 1
+}
+
+assert_safe_removal_path() {
+    local path="$1" label="$2"
+    case "$path" in
+        ""|"/") die "refusing to remove unsafe $label path: '$path'" ;;
+        *$'\n'*) die "refusing to remove $label path containing a newline" ;;
+    esac
+    case "$path" in
+        /bin|/boot|/dev|/etc|/home|/lib|/lib64|/media|/mnt|/opt|/proc|/root|/run|/sbin|/srv|/sys|/tmp|/usr|/var|/Applications|/Library|/System|/Users|/private)
+            die "refusing to remove unsafe $label path: $path"
+            ;;
+    esac
+}
+
+find_uninstall_compose_project_dir() {
+    local project_dir candidate
+    project_dir=$(current_project_dir)
+    if [ -z "$project_dir" ]; then
+        for candidate in "$INSTALL_DIR"/releases/*; do
+            if [ -f "$candidate/docker-compose.yml" ]; then
+                project_dir="$candidate"
+            fi
+        done
+    fi
+    printf '%s' "$project_dir"
+}
+
+confirm_uninstall() {
+    local data_dir="$1" install_root="$2" confirmation
+
+    log "WARNING: uninstalling coreX Manager is irreversible."
+    log "It will permanently remove:"
+    if [ "$TARGET" = "compose" ]; then
+        log "  - Docker Compose containers, networks, and named volumes"
+    else
+        log "  - Docker Swarm stack '$STACK_NAME', its services/networks, and local stack volumes"
+    fi
+    log "  - installation root: $install_root"
+    if ! path_is_within "$data_dir" "$install_root"; then
+        log "  - external data directory: $data_dir"
+    fi
+    log "Docker images and operating-system packages are not removed."
+
+    if [ "$ASSUME_YES" -eq 1 ]; then
+        log "Uninstall confirmation supplied with --yes."
+        return 0
+    fi
+
+    printf 'Type "uninstall" to continue: '
+    IFS= read -r confirmation || confirmation=""
+    [ "$confirmation" = "uninstall" ] || die "uninstall aborted"
+}
+
+check_uninstall_prerequisites() {
+    require_cmd awk
+    require_cmd sed
+    require_cmd docker
+    docker info >/dev/null 2>&1 || die "Docker is not running or this user cannot access the Docker socket"
+    if [ "$TARGET" = "compose" ]; then
+        docker compose version >/dev/null 2>&1 || die "Docker Compose plugin is not available"
+    else
+        swarm_check_prerequisites
+    fi
+}
+
+uninstall_compose() {
+    local project_dir
+    project_dir=$(find_uninstall_compose_project_dir)
+    [ -n "$project_dir" ] || die "no compose project file found in current or retained releases; installation files were not removed"
+    [ -n "$IMAGE_TAG" ] || IMAGE_TAG=main
+
+    log "Removing Docker Compose deployment..."
+    compose_env "$project_dir" down -v --remove-orphans \
+        || die "docker compose down failed; installation files were not removed"
+}
+
+swarm_wait_removed() {
+    local attempt=0 resources
+    while [ "$attempt" -lt 30 ]; do
+        resources=""
+        resources="${resources}$(docker service ls -q --filter "label=com.docker.stack.namespace=$STACK_NAME" 2>/dev/null || true)"
+        resources="${resources}$(docker ps -aq --filter "label=com.docker.stack.namespace=$STACK_NAME" 2>/dev/null || true)"
+        resources="${resources}$(docker network ls -q --filter "label=com.docker.stack.namespace=$STACK_NAME" 2>/dev/null || true)"
+        if [ -z "$resources" ]; then
+            log "Swarm resources removed."
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 2
+    done
+    return 1
+}
+
+swarm_remove_volumes() {
+    local volumes volume failed=0
+    if ! volumes=$(docker volume ls -q --filter "label=com.docker.stack.namespace=$STACK_NAME" 2>/dev/null); then
+        die "unable to list Docker volumes for stack '$STACK_NAME'; installation files were not removed"
+    fi
+    [ -n "$volumes" ] || return 0
+
+    while IFS= read -r volume; do
+        [ -n "$volume" ] || continue
+        log "Removing Docker volume $volume..."
+        if ! docker volume rm "$volume" >/dev/null; then
+            warn "unable to remove Docker volume $volume"
+            failed=1
+        fi
+    done <<EOF
+$volumes
+EOF
+    [ "$failed" -eq 0 ] || die "failed to remove one or more Swarm volumes; installation files were not removed"
+}
+
+uninstall_swarm() {
+    log "Removing Docker Swarm stack '$STACK_NAME'..."
+    docker stack rm "$STACK_NAME" \
+        || die "docker stack rm failed; installation files were not removed"
+    swarm_wait_removed \
+        || die "timed out waiting for Swarm resources to be removed; installation files were not removed"
+    swarm_remove_volumes
+}
+
+remove_uninstall_files() {
+    local data_dir="$1" install_root="$2"
+    assert_safe_removal_path "$install_root" "installation root"
+    assert_safe_removal_path "$data_dir" "data directory"
+
+    if ! path_is_within "$data_dir" "$install_root"; then
+        if [ -e "$data_dir" ] || [ -L "$data_dir" ]; then
+            log "Removing data directory $data_dir..."
+            rm -rf -- "$data_dir" \
+                || die "unable to remove data directory $data_dir; installation root was not removed"
+        fi
+    fi
+
+    log "Removing installation root $install_root..."
+    rm -rf -- "$install_root" \
+        || die "unable to remove installation root $install_root"
+}
+
+uninstall_installation() {
+    [ "$NO_DEPLOY" -eq 0 ] || die "--no-deploy cannot be used with uninstall"
+    if ! installer_installation_present; then
+        log "No coreX installation detected at $INSTALL_DIR; nothing to uninstall."
+        return 0
+    fi
+    [ -z "$TARGET" ] && TARGET=compose
+    validate_inputs
+
+    local install_root data_dir
+    install_root=$(canonicalize_absolute_path "$INSTALL_DIR")
+    data_dir=$(resolve_data_dir_path "$(env_get DATA_DIR "$INSTALL_DIR/.env")")
+    data_dir=$(canonicalize_absolute_path "$data_dir")
+    [ ! -L "$install_root" ] \
+        || die "refusing to uninstall through symlinked installation root $install_root; use its real path"
+    [ ! -L "$data_dir" ] \
+        || die "refusing to remove symlinked data directory $data_dir; use its real path or remove it manually"
+    assert_safe_removal_path "$install_root" "installation root"
+    assert_safe_removal_path "$data_dir" "data directory"
+
+    check_uninstall_prerequisites
+    confirm_uninstall "$data_dir" "$install_root"
+
+    if [ "$TARGET" = "compose" ]; then
+        uninstall_compose
+    else
+        uninstall_swarm
+    fi
+    remove_uninstall_files "$data_dir" "$install_root"
+
+    log "coreX Manager uninstall completed."
+}
+
 wait_for_api_health() {
     [ "$SKIP_HEALTH_CHECK" -eq 0 ] || {
         warn "skipping API health check because --skip-health-check was supplied"
@@ -978,7 +1207,7 @@ trap cleanup EXIT
 parse_args() {
     while [ "$#" -gt 0 ]; do
         case "$1" in
-            install|update|upgrade|status)
+            install|update|upgrade|status|uninstall)
                 [ -z "$COMMAND" ] || die "only one command may be supplied"
                 if [ "$1" = "upgrade" ]; then
                     COMMAND=update
@@ -1029,6 +1258,7 @@ parse_args() {
             --skip-health-check) SKIP_HEALTH_CHECK=1 ;;
             --no-deploy) NO_DEPLOY=1 ;;
             --allow-local-multi-node) ALLOW_LOCAL_MULTI_NODE=1 ;;
+            --yes) ASSUME_YES=1 ;;
             -h|--help)
                 usage
                 exit 0
@@ -1091,6 +1321,11 @@ main() {
 
     if [ "$COMMAND" = "status" ]; then
         show_status
+        exit 0
+    fi
+
+    if [ "$COMMAND" = "uninstall" ]; then
+        uninstall_installation
         exit 0
     fi
 

@@ -77,8 +77,17 @@ and chooses install or update automatically:
 sudo ./corex-install.sh
 ```
 
+To remove an installation, run `uninstall` against the same installation root.
+This is destructive: after confirmation it removes the Compose or Swarm
+deployment, named volumes, `.env`, secrets, backups, certificates, persistent data, and the
+installation root. Docker images and operating-system packages are left intact.
+
+```bash
+sudo ./corex-install.sh uninstall
+```
+
 The default installation root is `/opt/corex_manager`. See [deploy.md](deploy.md)
-for Swarm installation, installer options, backups, and update behavior.
+for Swarm installation, uninstall details, installer options, backups, and update behavior.
 
 - Web UI: [https://localhost:3443](https://localhost:3443)
 - API: [https://localhost:8000](https://localhost:8000)

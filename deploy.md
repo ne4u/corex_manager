@@ -43,6 +43,9 @@ target, release path, and basic service status:
 sudo ./corex-install.sh status
 ```
 
+`uninstall` removes the deployment and installation data after an explicit
+confirmation; see [Uninstalling](#uninstalling) before running it.
+
 ### Initial `.env` creation
 
 On a fresh install the installer creates `/opt/corex_manager/.env` (or the
@@ -193,6 +196,56 @@ inspection and manual recovery easier, but they do not provide automatic
 rollback after a database migration has run. Restore the database backup as
 well if you need to return to an earlier version.
 
+### Uninstalling
+
+`uninstall` is destructive and irreversible. It removes the Docker deployment,
+named volumes, `.env`, generated secrets, backups, certificates, persistent
+data, release trees, installer state, and the installation root. Take a backup
+first if any database content, certificates, or configuration must be preserved:
+
+```bash
+sudo ./corex-install.sh uninstall
+```
+
+The command prompts for the exact word `uninstall` before removing anything.
+For automation, `--yes` bypasses that prompt:
+
+```bash
+sudo ./corex-install.sh uninstall --yes
+```
+
+When a custom `--path` was used for installation, pass the same `--path` to
+uninstall. The command uses the saved Compose/Swarm target and Swarm stack name
+when available. It runs entirely from local state and release files; it does
+not resolve a Git ref, download a source archive, or probe prebuilt image
+manifests. If no installation is detected at the selected path, it exits as a
+no-op and never deletes an unrecognized directory.
+
+For Compose installations, uninstall runs `docker compose down -v --remove-orphans`
+using the active release (including `docker-compose.ha.yml`
+when HA is enabled). This removes Compose containers, networks, and named
+volumes. For Swarm installations, it runs `docker stack rm`, waits for
+stack-labeled resources to disappear, and removes local Docker volumes labeled
+with the stack namespace.
+
+After Docker cleanup succeeds, uninstall deletes the configured `DATA_DIR` when
+it is outside the installation root, then deletes the installation root itself.
+The configured paths are shown before confirmation. Safety checks reject empty,
+root, newline-containing, and well-known system paths. Symlinked installation
+roots and data directories are refused rather than partially removed. Docker
+cleanup or volume removal failures abort the uninstall before host files are
+deleted.
+
+Docker images and operating-system packages are not removed. Images may be
+shared with other containers or installations, and OS packages are host-level
+dependencies. Remove them manually if desired.
+
+Multi-node Swarm caveat: Docker volumes and host-path data are local to each
+Swarm node. Running uninstall on a manager removes the stack and cleans the
+local node's volumes and installation root, but it cannot delete files or
+volumes from remote worker nodes; clean those nodes separately if tasks were
+scheduled there.
+
 ### Installer options
 
 | Option | Description | Default |
@@ -210,6 +263,7 @@ well if you need to return to an earlier version.
 | `--skip-backup` | Skip pre-update backup | disabled |
 | `--skip-health-check` | Do not wait for API health | disabled |
 | `--no-deploy` | Stage files/env only; primarily for tests | disabled |
+| `--yes` | Skip the uninstall confirmation prompt | disabled |
 
 `COREX_REF` and `COREX_INSTALL_DIR` can be used instead of `--ref` and
 `--path`. `COREX_COMMIT` and `COREX_ARCHIVE_URL` are advanced testing or
@@ -266,10 +320,9 @@ require before dependency PRs are merged.
 
 Known smoke-test coverage limits: GeoIP database loading requires a MaxMind
 license key and is not exercised; CAPTCHA widget CDN URLs are not fetched;
-`mcp-gateway-rs` starts unconfigured (`configured=false` is expected); Valkey
-runs without a password because the stock compose file hardcodes cap's
-`REDIS_URL` without credentials; and the optional Rust Lua modules (req_fp,
-compression, resp_transform, img_2_webp, api_armor) are not enabled because
+`mcp-gateway-rs` starts unconfigured (`configured=false` is expected); and
+the optional Rust Lua modules (req_fp, compression, resp_transform,
+img_2_webp, api_armor) are not enabled because
 enabling them currently breaks generated-config validation on main — a
 pre-existing issue independent of any dependency update.
 

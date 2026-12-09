@@ -130,6 +130,13 @@ test_fresh_install() {
     grep -q "COMMIT=$TEST_COMMIT" "$install_dir/.corex-install-state" \
         || fail "state file does not contain the expected commit"
 
+    grep -Fq "VALKEY_URL=\${CAP_VALKEY_URL:-redis://\${VALKEY_PASSWORD:+:\${VALKEY_PASSWORD}@}valkey:6379}" \
+        "$current_target/docker-compose.yml" \
+        || fail "compose cap service does not pass Valkey credentials"
+    grep -Fq "VALKEY_URL=\${CAP_VALKEY_URL:-redis://\${VALKEY_PASSWORD:+:\${VALKEY_PASSWORD}@}valkey:6379}" \
+        "$current_target/docker-swarm.yml" \
+        || fail "swarm cap service does not pass Valkey credentials"
+
     secret_before=$(sed -n -E 's/^SECRET_KEY=(.*)$/\1/p' "$env_file" | tail -n 1)
     printf '%s' "$secret_before" >"$TMP_ROOT/secret-before"
 }
@@ -273,6 +280,14 @@ case "${1:-}" in
         printf 'no such manifest\n' >&2
         exit 1
         ;;
+    volume)
+        if [ "${2:-}" = "ls" ]; then
+            case " $* " in
+                *" label=com.docker.stack.namespace=corex "*) printf '%s\n' corex_haproxy-run corex_vector-data ;;
+            esac
+        fi
+        exit 0
+        ;;
 esac
 exit 0
 SHIM
@@ -309,13 +324,14 @@ SHIM
 run_installer_with_shim() {
     local shim_dir="$1" shim_log="$2" manifest_ok="$3"
     shift 3
-    local saved_path="$PATH" rc real_curl
+    local saved_path="$PATH" rc real_curl installer_script
     real_curl=$(command -v curl) || fail "curl is required for installer shim tests"
+    installer_script="${COREX_INSTALLER_SCRIPT:-$REPO_ROOT/install.sh}"
     export COREX_REAL_CURL="$real_curl"
     export PATH="$shim_dir:$PATH"
     export DOCKER_SHIM_LOG="$shim_log" DOCKER_SHIM_MANIFEST_OK="$manifest_ok"
     env COREX_COMMIT="${COMMIT_OVERRIDE:-$TEST_COMMIT}" COREX_ARCHIVE_URL="file://$ARCHIVE" \
-        "$REPO_ROOT/install.sh" "$@" && rc=0 || rc=$?
+        "$installer_script" "$@" && rc=0 || rc=$?
     export PATH="$saved_path"
     unset DOCKER_SHIM_LOG DOCKER_SHIM_MANIFEST_OK COREX_REAL_CURL
     return "$rc"
@@ -485,6 +501,220 @@ test_skip_build_pins_previous_commit_tag() {
     fi
 }
 
+test_compose_uninstall_removes_installation() {
+    local install_dir="$TMP_ROOT/install-uninstall-compose" shim_dir="$TMP_ROOT/shim-uninstall-compose" \
+        shim_log="$TMP_ROOT/shim-uninstall-compose.log" run_log="$TMP_ROOT/uninstall-compose.log" \
+        install_log="$TMP_ROOT/uninstall-compose-install.log" curl_log rc
+
+    run_installer install --path "$install_dir" --target compose --no-deploy >"$install_log" 2>&1 || {
+        cat "$install_log" >&2
+        fail "compose uninstall fixture install failed"
+    }
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    COREX_INSTALLER_SCRIPT="$install_dir/corex-install.sh" run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        uninstall --path "$install_dir" --yes \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "compose uninstall run failed"
+    fi
+
+    [ ! -e "$install_dir" ] || fail "compose uninstall did not remove the installation root"
+    grep -q -E '^docker compose .* down -v --remove-orphans' "$shim_log" \
+        || fail "compose uninstall did not run docker compose down -v --remove-orphans"
+    grep -q 'coreX Manager uninstall completed' "$run_log" \
+        || fail "compose uninstall completion message missing"
+    if grep -q 'manifest inspect' "$shim_log"; then
+        fail "uninstall probed prebuilt image manifests"
+    fi
+    if grep -q -E 'Resolved |Downloading source archive' "$run_log"; then
+        fail "uninstall resolved or downloaded a source release"
+    fi
+    curl_log="$shim_log.curl"
+    if [ -e "$curl_log" ] && [ -s "$curl_log" ]; then
+        fail "uninstall invoked curl"
+    fi
+}
+
+test_uninstall_confirmation_prompt() {
+    local install_dir="$TMP_ROOT/install-uninstall-prompt" shim_dir="$TMP_ROOT/shim-uninstall-prompt" \
+        shim_log="$TMP_ROOT/shim-uninstall-prompt.log" install_log="$TMP_ROOT/uninstall-prompt-install.log" \
+        missing_log="$TMP_ROOT/uninstall-missing.log" wrong_log="$TMP_ROOT/uninstall-wrong.log" \
+        accept_log="$TMP_ROOT/uninstall-accept.log" missing_rc wrong_rc accept_rc
+
+    run_installer install --path "$install_dir" --target compose --no-deploy >"$install_log" 2>&1 || {
+        cat "$install_log" >&2
+        fail "prompt uninstall fixture install failed"
+    }
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    set +e
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        uninstall --path "$install_dir" </dev/null >"$missing_log" 2>&1
+    missing_rc=$?
+    printf 'wrong\n' | run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        uninstall --path "$install_dir" >"$wrong_log" 2>&1
+    wrong_rc=$?
+    set -e
+
+    [ "$missing_rc" -ne 0 ] || fail "uninstall succeeded without confirmation input"
+    [ "$wrong_rc" -ne 0 ] || fail "uninstall succeeded with an incorrect confirmation"
+    grep -q 'uninstall aborted' "$missing_log" || fail "missing confirmation did not abort uninstall"
+    grep -q 'uninstall aborted' "$wrong_log" || fail "incorrect confirmation did not abort uninstall"
+    assert_dir "$install_dir"
+    if grep -q 'down -v' "$shim_log"; then
+        fail "compose down ran before uninstall confirmation"
+    fi
+
+    : >"$shim_log"
+    set +e
+    printf 'uninstall\n' | run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        uninstall --path "$install_dir" >"$accept_log" 2>&1
+    accept_rc=$?
+    set -e
+
+    if [ "$accept_rc" -ne 0 ]; then
+        cat "$accept_log" >&2
+        fail "confirmed uninstall failed"
+    fi
+    [ ! -e "$install_dir" ] || fail "confirmed uninstall did not remove the installation root"
+    grep -q -E '^docker compose .* down -v --remove-orphans' "$shim_log" \
+        || fail "confirmed uninstall did not run compose cleanup"
+}
+
+test_swarm_uninstall_removes_stack_and_volumes() {
+    local install_dir="$TMP_ROOT/install-uninstall-swarm" shim_dir="$TMP_ROOT/shim-uninstall-swarm" \
+        shim_log="$TMP_ROOT/shim-uninstall-swarm.log" run_log="$TMP_ROOT/uninstall-swarm.log" \
+        install_log="$TMP_ROOT/uninstall-swarm-install.log" rc
+
+    run_installer install --path "$install_dir" --target swarm --no-deploy >"$install_log" 2>&1 || {
+        cat "$install_log" >&2
+        fail "swarm uninstall fixture install failed"
+    }
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        uninstall --path "$install_dir" --yes \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "swarm uninstall run failed"
+    fi
+
+    [ ! -e "$install_dir" ] || fail "swarm uninstall did not remove the installation root"
+    grep -q -E '^docker stack rm corex( |$)' "$shim_log" \
+        || fail "swarm uninstall did not remove the corex stack"
+    grep -q -E '^docker volume rm corex_haproxy-run( |$)' "$shim_log" \
+        || fail "swarm uninstall did not remove the haproxy-run volume"
+    grep -q -E '^docker volume rm corex_vector-data( |$)' "$shim_log" \
+        || fail "swarm uninstall did not remove the vector-data volume"
+}
+
+test_uninstall_removes_external_data_dir() {
+    local install_dir="$TMP_ROOT/install-uninstall-external" external_dir="$TMP_ROOT/external-corex-data" \
+        shim_dir="$TMP_ROOT/shim-uninstall-external" shim_log="$TMP_ROOT/shim-uninstall-external.log" \
+        run_log="$TMP_ROOT/uninstall-external.log" install_log="$TMP_ROOT/uninstall-external-install.log" rc
+
+    mkdir -p "$install_dir"
+    printf 'DATA_DIR=%s\n' "$external_dir" >"$install_dir/.env"
+    run_installer install --path "$install_dir" --target compose --no-deploy >"$install_log" 2>&1 || {
+        cat "$install_log" >&2
+        fail "external-data uninstall fixture install failed"
+    }
+    assert_dir "$external_dir"
+    touch "$external_dir/sentinel"
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        uninstall --path "$install_dir" --yes \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "external-data uninstall run failed"
+    fi
+
+    [ ! -e "$install_dir" ] || fail "external-data uninstall did not remove the installation root"
+    [ ! -e "$external_dir" ] || fail "external-data uninstall did not remove the external data directory"
+    grep -q 'external data directory' "$run_log" \
+        || fail "external data directory was not disclosed before uninstall"
+}
+
+test_uninstall_rejects_unsafe_data_dir() {
+    local install_dir="$TMP_ROOT/install-uninstall-unsafe" run_log="$TMP_ROOT/uninstall-unsafe.log" rc
+
+    mkdir -p "$install_dir"
+    printf 'DATA_DIR=/\n' >"$install_dir/.env"
+    touch "$install_dir/.corex-install-state"
+
+    set +e
+    "$REPO_ROOT/install.sh" uninstall --path "$install_dir" --yes >"$run_log" 2>&1
+    rc=$?
+    set -e
+
+    [ "$rc" -ne 0 ] || fail "uninstall unexpectedly accepted DATA_DIR=/"
+    grep -q 'refusing to remove unsafe data directory' "$run_log" \
+        || fail "unsafe DATA_DIR rejection message missing"
+    assert_file "$install_dir/.env"
+}
+
+test_uninstall_rejects_symlinked_data_dir() {
+    local install_dir="$TMP_ROOT/install-uninstall-symlink" real_data="$TMP_ROOT/real-uninstall-data" \
+        link_data="$TMP_ROOT/link-uninstall-data" run_log="$TMP_ROOT/uninstall-symlink.log" rc
+
+    mkdir -p "$install_dir" "$real_data"
+    ln -s "$real_data" "$link_data"
+    printf 'DATA_DIR=%s\n' "$link_data" >"$install_dir/.env"
+    touch "$install_dir/.corex-install-state"
+
+    set +e
+    "$REPO_ROOT/install.sh" uninstall --path "$install_dir" --yes >"$run_log" 2>&1
+    rc=$?
+    set -e
+
+    [ "$rc" -ne 0 ] || fail "uninstall unexpectedly accepted a symlinked DATA_DIR"
+    grep -q 'refusing to remove symlinked data directory' "$run_log" \
+        || fail "symlinked DATA_DIR rejection message missing"
+    assert_dir "$real_data"
+    assert_symlink "$link_data"
+}
+
+test_uninstall_rejects_no_deploy() {
+    local run_log="$TMP_ROOT/uninstall-no-deploy.log" rc
+
+    set +e
+    "$REPO_ROOT/install.sh" uninstall --path "$TMP_ROOT/install-uninstall-no-deploy" --no-deploy >"$run_log" 2>&1
+    rc=$?
+    set -e
+
+    [ "$rc" -ne 0 ] || fail "uninstall unexpectedly accepted --no-deploy"
+    grep -q -- '--no-deploy cannot be used with uninstall' "$run_log" \
+        || fail "--no-deploy uninstall rejection message missing"
+}
+
+test_uninstall_missing_installation_is_noop() {
+    local install_dir="$TMP_ROOT/install-uninstall-missing" run_log="$TMP_ROOT/uninstall-missing.log"
+
+    "$REPO_ROOT/install.sh" uninstall --path "$install_dir" --yes >"$run_log" 2>&1 || {
+        cat "$run_log" >&2
+        fail "missing-installation uninstall should be a no-op"
+    }
+    grep -q 'nothing to uninstall' "$run_log" \
+        || fail "missing-installation uninstall did not print a no-op message"
+    [ ! -e "$install_dir" ] || fail "missing-installation uninstall created or removed an unrecognized path"
+}
+
 make_archive
 test_fresh_install
 test_update_preserves_env
@@ -498,5 +728,13 @@ test_missing_prebuilt_falls_back_to_build
 test_build_local_forces_build
 test_swarm_prebuilt_deploys_ghcr_refs
 test_skip_build_pins_previous_commit_tag
+test_compose_uninstall_removes_installation
+test_uninstall_confirmation_prompt
+test_swarm_uninstall_removes_stack_and_volumes
+test_uninstall_removes_external_data_dir
+test_uninstall_rejects_unsafe_data_dir
+test_uninstall_rejects_symlinked_data_dir
+test_uninstall_rejects_no_deploy
+test_uninstall_missing_installation_is_noop
 
 printf 'install.sh structural tests passed\n'

@@ -302,6 +302,7 @@ def smoke(env: dict, env_values: dict[str, str]) -> None:
     )
     wait_http("mcp-server health", "http://localhost:8082/healthz")
     wait_http("mcp-gateway-rs health", "http://localhost:8089/healthz")
+    wait_http("cap health", "http://localhost:3001/health", validate=is_api_health)
 
     # ---- authenticated control-plane health ----
     log("Logging in as admin...")
