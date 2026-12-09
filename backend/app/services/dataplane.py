@@ -157,7 +157,7 @@ def reload_haproxy(
             current.raise_for_status()
             r = c.post(
                 "/services/haproxy/configuration/raw?skip_version=true&force_reload=true",
-                content=current.json()["data"],
+                content=current.content,
                 headers={"Content-Type": "text/plain"},
             )
             r.raise_for_status()

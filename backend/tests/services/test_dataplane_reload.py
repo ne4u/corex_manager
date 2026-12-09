@@ -19,7 +19,7 @@ def test_reload_reposts_raw_config_with_force_reload(monkeypatch):
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
         if request.method == "GET" and request.url.path == "/v3/services/haproxy/configuration/raw":
-            return httpx.Response(200, json={"_version": 3, "data": "global\n  daemon\n"})
+            return httpx.Response(200, text="global\n  daemon\n", headers={"Content-Type": "text/plain"})
         if request.method == "POST" and request.url.path == "/v3/services/haproxy/configuration/raw":
             return httpx.Response(201, text='"ok"', headers={"Reload-ID": "r1"})
         return httpx.Response(405)
