@@ -1,9 +1,11 @@
 name: Publish images
 
-# Builds multi-arch (amd64 + arm64) images for all coreX services and pushes
-# them to GHCR on every push to main. The installer pulls these prebuilt
-# images by default (keyed by 12-char commit SHA) and falls back to a local
-# build when no image exists for the target commit.
+# Publishes multi-arch (amd64 + arm64) images for all coreX services on every
+# push to main. Only images whose build inputs changed are rebuilt; unchanged
+# images are copied forward from the previous commit's validated tag without a
+# container build. The installer pulls these prebuilt images by default (keyed
+# by 12-char commit SHA) and falls back to a local build when no image exists
+# for the target commit.
 #
 # Weekly schedule runs the retention cleanup only (no rebuilds — re-pushing a
 # SHA tag with newer base-image content would violate the installer's
@@ -26,34 +28,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    name: Publish ${{ matrix.name }}
+  container-changes:
+    name: Detect impacted container images
     runs-on: ubuntu-latest
     if: github.event_name != 'schedule'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - name: corex-api
-            context: .
-            file: backend/Dockerfile
-          - name: corex-frontend
-            context: frontend
-            file: frontend/Dockerfile
-          - name: corex-haproxy
-            context: .
-            file: haproxy/Dockerfile
-          - name: corex-mcp-gateway-rs
-            context: mcp-gateway-rs
-            file: mcp-gateway-rs/Dockerfile
-          - name: corex-mcp-server
-            context: .
-            file: mcp-server/Dockerfile
+    outputs:
+      any: ${{ steps.detect.outputs.any }}
+      publish_matrix: ${{ steps.detect.outputs.publish_matrix }}
+      short_sha: ${{ steps.detect.outputs.short_sha }}
+      previous_short_sha: ${{ steps.detect.outputs.previous_short_sha }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Test container image classifier
+        run: python3 scripts/test_container_image_matrix.py
+
+      - name: Detect impacted images
+        id: detect
+        run: python3 scripts/container_image_matrix.py --workflow publish
+
+  build:
+    name: Publish ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    needs: container-changes
+    if: github.event_name != 'schedule' && needs.container-changes.outputs.publish_matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.container-changes.outputs.publish_matrix) }}
+    steps:
+      - name: Checkout
+        if: matrix.action == 'build'
+        uses: actions/checkout@v4
+
       - name: Set up QEMU
+        if: matrix.action == 'build'
         uses: docker/setup-qemu-action@v3
 
       - name: Set up Docker Buildx
@@ -68,8 +78,71 @@ jobs:
 
       - name: Compute image tags
         id: meta
+        env:
+          PREVIOUS_SHORT_SHA: ${{ needs.container-changes.outputs.previous_short_sha }}
         run: |
           echo "short_sha=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "previous_short_sha=$PREVIOUS_SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Inspect previous image tag
+        if: matrix.action == 'copy'
+        id: previous
+        env:
+          IMAGE: ghcr.io/ne4u/${{ matrix.image }}
+          PREVIOUS_TAG: ${{ needs.container-changes.outputs.previous_short_sha }}
+        run: |
+          available=false
+          source="$IMAGE:$PREVIOUS_TAG"
+
+          if [ -z "$PREVIOUS_TAG" ]; then
+            echo "No previous commit tag is available; fallback build required."
+          elif ! raw=$(docker buildx imagetools inspect "$source" --raw 2>/dev/null); then
+            echo "Previous image $source is missing; fallback build required."
+          elif ! printf '%s' "$raw" | jq -e '[.manifests[]?.platform | select(.os == "linux") | .architecture] | (index("amd64") != null and index("arm64") != null)' >/dev/null; then
+            echo "Previous image $source is not a valid linux/amd64+linux/arm64 index; fallback build required."
+          else
+            available=true
+            echo "Previous image $source is valid; copying it forward."
+          fi
+
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout for fallback build
+        if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU for fallback build
+        if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx for fallback build
+        if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Copy forward unchanged image
+        if: matrix.action == 'copy' && steps.previous.outputs.available == 'true'
+        env:
+          IMAGE: ghcr.io/ne4u/${{ matrix.image }}
+          CURRENT_TAG: ${{ steps.meta.outputs.short_sha }}
+          PREVIOUS_TAG: ${{ steps.meta.outputs.previous_short_sha }}
+        run: |
+          set -euo pipefail
+          source="$IMAGE:$PREVIOUS_TAG"
+          target="$IMAGE:$CURRENT_TAG"
+
+          echo "Copying $source to $target and $IMAGE:main without rebuilding"
+          docker buildx imagetools create \
+            --tag "$target" \
+            --tag "$IMAGE:main" \
+            "$source"
+
+          source_digest=$(docker buildx imagetools inspect "$source" --format '{{json .Manifest.Digest}}' | jq -r .)
+          target_digest=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest.Digest}}' | jq -r .)
+          if [ "$source_digest" != "$target_digest" ]; then
+            echo "Copied digest mismatch: source=$source_digest target=$target_digest" >&2
+            exit 1
+          fi
+          echo "Copied digest verified: $target_digest"
 
       # QEMU benchmarking note: emulated arm64 Rust compilation is slow. If
       # job durations prove painful, migrate to native ubuntu-24.04-arm
@@ -78,6 +151,7 @@ jobs:
       # The separate `publish-` cache scope keeps arm64 layers from evicting
       # the amd64-only PR-validation cache used by ci.yml.
       - name: Build and push multi-arch image
+        if: matrix.action == 'build' || (matrix.action == 'copy' && steps.previous.outputs.available != 'true')
         uses: docker/build-push-action@v5
         with:
           context: ${{ matrix.context }}
@@ -86,15 +160,16 @@ jobs:
           push: true
           provenance: true
           tags: |
-            ghcr.io/ne4u/${{ matrix.name }}:${{ steps.meta.outputs.short_sha }}
-            ghcr.io/ne4u/${{ matrix.name }}:main
-          cache-from: type=gha,scope=publish-${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=publish-${{ matrix.name }}
+            ghcr.io/ne4u/${{ matrix.image }}:${{ steps.meta.outputs.short_sha }}
+            ghcr.io/ne4u/${{ matrix.image }}:main
+          cache-from: type=gha,scope=publish-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=publish-${{ matrix.image }}
 
       - name: Verify multi-arch manifest
+        if: matrix.action == 'build' || (matrix.action == 'copy' && steps.previous.outputs.available != 'true')
         run: |
           docker buildx imagetools inspect \
-            "ghcr.io/ne4u/${{ matrix.name }}:${{ steps.meta.outputs.short_sha }}"
+            "ghcr.io/ne4u/${{ matrix.image }}:${{ steps.meta.outputs.short_sha }}"
 
   retention-cleanup:
     name: Prune old SHA-tagged image versions

@@ -226,10 +226,11 @@ what the installer pins) and the moving `main` tag. Images carry SLSA build
 provenance attestations. A retention job prunes SHA-tagged versions beyond
 the newest 20 per package; `main` is never pruned.
 
-One-time maintainer setup: after the first publish run, open each auto-created
-`corex-api`, `corex-haproxy`, `corex-frontend`, `corex-mcp-gateway-rs`, and
-`corex-mcp-server` package under the `ne4u` account on GitHub and set its
-visibility to **public**. Until then anonymous pulls fail and installers
+The packages are auto-created on first push and inherit the public
+visibility of the repository (verified 2026-12-08: anonymous
+`docker manifest inspect` works with no manual step). If a package ever ends
+up private — for example after a visibility change or a manual push — open
+its settings page on GitHub and flip it back to public, or installers will
 silently use the local-build fallback.
 
 ## Dependency update automation
