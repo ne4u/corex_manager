@@ -219,18 +219,27 @@ def wait_containers(timeout: int = 240) -> None:
     raise SmokeFailure(f"timed out after {timeout}s waiting for containers")
 
 
+def is_api_health(body: str) -> bool:
+    """True only for the API's own /health JSON, not e.g. the SPA index.html fallback."""
+    try:
+        return json.loads(body) == {"status": "ok"}
+    except json.JSONDecodeError:
+        return False
+
+
 def wait_http(description: str, url: str, timeout: int = 90, token: str | None = None,
-              basic: tuple[str, str] | None = None, expect: int = 200) -> str:
+              basic: tuple[str, str] | None = None, expect: int = 200,
+              validate=None) -> str:
     log(f"Waiting for {description} ({url})...")
     deadline = time.time() + timeout
     last = "no response"
     while time.time() < deadline:
         try:
             status, body = http(url, token=token, basic=basic, timeout=5)
-            if status == expect:
+            if status == expect and (validate is None or validate(body)):
                 log(f"{description}: {status}")
                 return body
-            last = f"status {status}"
+            last = f"status {status}" if status != expect else f"unexpected body: {body[:200]!r}"
         except Exception as exc:  # connection refused, TLS handshake, timeouts
             last = f"{type(exc).__name__}: {exc}"
         time.sleep(2)
@@ -282,9 +291,9 @@ def dump_diagnostics(env: dict) -> None:
 
 def smoke(env: dict, env_values: dict[str, str]) -> None:
     # ---- endpoint reachability ----
-    wait_http("API direct health", f"{API}/api/v1/health")
+    wait_http("API direct health", f"{API}/api/v1/health", validate=is_api_health)
     wait_http("frontend HTML", "http://localhost:3000/")
-    wait_http("frontend-to-API proxy", "http://localhost:3000/api/v1/health")
+    wait_http("frontend-to-API proxy", "http://localhost:3000/api/v1/health", validate=is_api_health)
     wait_http("HAProxy stats", "http://localhost:8404/")
     wait_http(
         "Data Plane API",
@@ -363,6 +372,9 @@ def smoke(env: dict, env_values: dict[str, str]) -> None:
     log("Applying generated configuration...")
     applied = api_json("config/apply", method="POST", token=token, json_body={})
     task_id = applied.get("task_id")
+    if not task_id:
+        raise SmokeFailure(f"config/apply returned no task_id: {json.dumps(applied)[:500]}")
+    task: dict = {}
     if task_id:
         deadline = time.time() + 120
         while time.time() < deadline:
@@ -394,10 +406,23 @@ def smoke(env: dict, env_values: dict[str, str]) -> None:
             time.sleep(2)
         else:
             raise SmokeFailure(f"config apply task {task_id} did not finish within 120s")
+
+    # reload_haproxy() falls back to the master socket when the Data Plane API
+    # reload fails and still reports success, so a task "success" alone does
+    # not prove the Data Plane reload path works.
+    if env_values.get("DATAPLANE_API_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on"):
+        reload_message = str((task.get("result") or {}).get("message", ""))
+        if "via Data Plane API" not in reload_message:
+            raise SmokeFailure(
+                "config apply reloaded HAProxy without the Data Plane API "
+                f"(socket fallback?): {json.dumps(task.get('result'))[:800]}"
+            )
+        log("HAProxy reloaded via the Data Plane API.")
     log("Config applied successfully (validation + reload completed).")
 
     # ---- end-to-end traffic through HAProxy ----
-    wait_http("proxied API health through HAProxy", f"{HAPROXY}/api/v1/health", timeout=90)
+    wait_http("proxied API health through HAProxy", f"{HAPROXY}/api/v1/health", timeout=90,
+              validate=is_api_health)
 
     scan_haproxy_logs()
 
