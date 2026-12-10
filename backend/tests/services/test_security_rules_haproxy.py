@@ -1328,9 +1328,32 @@ def test_translate_geoip_country_in_list_uses_lua(db, tmp_path, monkeypatch):
     write_security_list_files(db)
 
     cond, _ = translate(parse_expression("ip.geoip.country in $geo:blocked-countries"), db)
-    assert "var(txn.geo_country)" in cond
-    assert "-f " in cond
+    # var() fetches are typeless — HAProxy requires an explicit -m str before -f
+    assert "var(txn.geo_country) -m str -f " in cond
     assert "blocked-countries.lst" in cond
+
+
+def test_translate_ja4_in_list_uses_var_fetch(db, tmp_path, monkeypatch):
+    """A ja4-list reference reads var(txn.ja4) — requires explicit -m str."""
+    from app.core.config import get_settings
+    from app.models.models import Ja4List, Ja4ListEntry
+    from app.services.security_lists import write_security_list_files
+
+    s = get_settings()
+    lists_dir = tmp_path / "lists"
+    lists_dir.mkdir()
+    monkeypatch.setattr(s, "SECURITY_LISTS_DIR", str(lists_dir))
+
+    jl = Ja4List(name="bot-ja4s")
+    db.add(jl)
+    db.flush()
+    db.add(Ja4ListEntry(list_id=jl.id, value="t13d1516h2_8daaf6152771_b186095e22b6"))
+    db.commit()
+    write_security_list_files(db)
+
+    cond, _ = translate(parse_expression("http.request.ja4 in $ja4:bot-ja4s"), db)
+    assert "var(txn.ja4) -m str -f " in cond
+    assert "bot-ja4s.lst" in cond
 
 
 def test_translate_geoip_falls_back_to_geoip2_when_lua_disabled(db, tmp_path, monkeypatch):

@@ -398,6 +398,17 @@ def _resolve_risk_ruleset_field(field: str, db: Session) -> tuple[str, str, str,
     return None
 
 
+def _list_file_cond(fetch: str, list_path: str, match: str) -> str:
+    """Emit a ``{ fetch -f path }`` file-match condition.
+
+    var() sample fetches are typeless, so HAProxy requires an explicit ``-m``
+    (``str`` for string lists, ``ip`` for CIDR lists). Typed fetches like
+    ``src`` keep their implicit matching method.
+    """
+    m = f" -m {match}" if fetch.startswith("var(") else ""
+    return f"{{ {fetch}{m} -f {list_path} }}"
+
+
 def _translate_leaf(node: dict[str, Any], db: Session) -> str:
     """Translate a single leaf condition to a HAProxy condition fragment.
 
@@ -611,11 +622,11 @@ def _translate_leaf(node: dict[str, Any], db: Session) -> str:
         if list_type == "asn":
             cond = f"{{ {fetch} -m str -f {list_path} }}"
         elif list_type == "geo":
-            cond = f"{{ {fetch} -f {list_path} }}"
+            cond = _list_file_cond(fetch, list_path, "str")
         elif list_type == "ja4":
-            cond = f"{{ {_JA4_FETCH} -f {list_path} }}"
+            cond = _list_file_cond(_JA4_FETCH, list_path, "str")
         elif list_type == "network":
-            cond = f"{{ {fetch} -f {list_path} }}"
+            cond = _list_file_cond(fetch, list_path, "ip")
         elif list_type == "pattern":
             # Pattern lists are field-agnostic but only valid for string-typed
             # fields (regex matching against the sample). Reject non-string fields.
