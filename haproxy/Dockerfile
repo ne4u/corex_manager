@@ -88,10 +88,12 @@ RUN cargo build --release -p haproxy-req-fp-module \
 FROM ${REQ_FP_MODULE_IMAGE} AS req-fp-builder
 
 # Stage 2: HAProxy runtime
-FROM haproxytech/haproxy-alpine:3.4.8
+FROM haproxytech/haproxy-alpine:3.5.0
 
 USER root
-ARG DATAPLANEAPI_VERSION=3.4.7
+# No 3.5.x dataplaneapi release exists yet; the 3.4 series validates against
+# the running haproxy binary so it stays compatible with 3.5.
+ARG DATAPLANEAPI_VERSION=3.4.9
 # dataplaneapi release arch is auto-detected from BuildKit's TARGETARCH
 # (amd64->x86_64, 386->i386; arm64/arm/ppc64le/s390x match as-is).
 # Requires BuildKit (DOCKER_BUILDKIT=1, default on modern Docker); the

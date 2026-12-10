@@ -341,7 +341,7 @@ export default function Metrics() {
     const isBytes = m.format === 'bytes'
     const yAxisUnit = isBytes ? undefined : m.unit
     const tickFmt = isBytes ? (v: number) => fmtBytesRate(v) : undefined
-    const tooltipFmt = isBytes ? (v: number) => fmtBytesRate(v) : undefined
+    const tooltipFmt = isBytes ? (v: unknown) => fmtBytesRate(Number(v)) : undefined
     const legendH = estimateLegendHeight(m.defs.map((d) => d.key), cardWidths[m.title] || 600)
     const chartHeight = 180 + legendH
     return (
@@ -463,7 +463,7 @@ export default function Metrics() {
     const activeNames = hasSelection ? allNames.filter((name) => selection[name] === true) : allNames
     const isBytes = format === 'bytes'
     const tickFmt = isBytes ? (v: number) => fmtBytesRate(v) : undefined
-    const tooltipFmt = isBytes ? (v: number) => fmtBytesRate(v) : undefined
+    const tooltipFmt = isBytes ? (v: unknown) => fmtBytesRate(Number(v)) : undefined
     const series = data.map((pt) => {
       const row: Record<string, number | string> = { time: formatTimeCompact(pt.time) }
       const proxies = (pt[kind] || {}) as Record<string, Record<string, number>>
@@ -940,7 +940,7 @@ export default function Metrics() {
                     <YAxis tick={{ fontSize: 10 }} stroke="rgb(var(--color-text-tertiary))" tickFormatter={(v: number) => fmtBytesRate(v)} />
                     <Tooltip
                       contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle}
-                      formatter={(v: number) => fmtBytes(v)}
+                      formatter={(v) => fmtBytes(Number(v))}
                     />
                     <Legend wrapperStyle={{ fontSize: 10 }} />
                     <Area type="monotone" dataKey="memory_cache" name={t('pages:metrics.bandwidth.memoryCache')} stackId="bw" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.6} isAnimationActive={false} />
@@ -973,7 +973,7 @@ export default function Metrics() {
                         <YAxis tick={{ fontSize: 10 }} stroke="rgb(var(--color-text-tertiary))" tickFormatter={(v: number) => fmtBytesRate(v)} />
                         <Tooltip
                           contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle}
-                          formatter={(v: number) => fmtBytes(v)}
+                          formatter={(v) => fmtBytes(Number(v))}
                         />
                         <Line type="monotone" dataKey="value" stroke={color} dot={false} strokeWidth={2} isAnimationActive={false} />
                       </LineChart>

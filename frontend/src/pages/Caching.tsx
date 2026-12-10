@@ -377,7 +377,7 @@ export default function Caching() {
                   <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border-subtle))" />
                   <XAxis dataKey="timestamp" tickFormatter={formatTimeCompact} stroke="rgb(var(--color-text-tertiary))" fontSize={11} />
                   <YAxis stroke="rgb(var(--color-text-tertiary))" fontSize={11} domain={[0, 100]} unit="%" />
-                  <Tooltip labelFormatter={formatTimeCompact} formatter={(v: number) => `${v.toFixed(1)}%`} contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle} />
+                  <Tooltip labelFormatter={(label) => formatTimeCompact(String(label))} formatter={(v) => `${Number(v).toFixed(1)}%`} contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle} />
                   <Legend />
                   <Line type="monotone" dataKey="haproxy_hit_rate" name="Memory Hit Rate" stroke="#3b82f6" dot={false} strokeWidth={2} />
                   <Line type="monotone" dataKey="disk_hit_rate" name="Disk Hit Rate" stroke="#22c55e" dot={false} strokeWidth={2} />
@@ -393,7 +393,7 @@ export default function Caching() {
                   <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border-subtle))" />
                   <XAxis dataKey="timestamp" tickFormatter={formatTimeCompact} stroke="rgb(var(--color-text-tertiary))" fontSize={11} />
                   <YAxis stroke="rgb(var(--color-text-tertiary))" fontSize={11} />
-                  <Tooltip labelFormatter={formatTimeCompact} contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle} />
+                  <Tooltip labelFormatter={(label) => formatTimeCompact(String(label))} contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle} />
                   <Legend />
                   <Area type="monotone" dataKey="haproxy_cache_hit" name="Memory Hits" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.3} />
                   <Area type="monotone" dataKey="disk_cache_hit" name="Disk Hits" stroke="#22c55e" fill="#22c55e" fillOpacity={0.3} />
@@ -409,7 +409,7 @@ export default function Caching() {
                   <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border-subtle))" />
                   <XAxis dataKey="timestamp" tickFormatter={formatTimeCompact} stroke="rgb(var(--color-text-tertiary))" fontSize={11} />
                   <YAxis stroke="rgb(var(--color-text-tertiary))" fontSize={11} />
-                  <Tooltip labelFormatter={formatTimeCompact} contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle} />
+                  <Tooltip labelFormatter={(label) => formatTimeCompact(String(label))} contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle} />
                   <Legend />
                   <Line type="monotone" dataKey="haproxy_cache_miss" name="Memory Misses" stroke="#ef4444" dot={false} />
                   <Line type="monotone" dataKey="disk_cache_miss" name="Disk Misses" stroke="#f97316" dot={false} />
@@ -426,7 +426,7 @@ export default function Caching() {
                     <CartesianGrid strokeDasharray="3 3" stroke="rgb(var(--color-border-subtle))" />
                     <XAxis dataKey="timestamp" tickFormatter={formatTimeCompact} stroke="rgb(var(--color-text-tertiary))" fontSize={11} />
                     <YAxis stroke="rgb(var(--color-text-tertiary))" fontSize={11} />
-                    <Tooltip labelFormatter={formatTimeCompact} contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle} />
+                    <Tooltip labelFormatter={(label) => formatTimeCompact(String(label))} contentStyle={chartTooltipContentStyle} labelStyle={chartTooltipLabelStyle} />
                     <Line type="monotone" dataKey="disk_cache_objects" name="Objects" stroke="#22c55e" dot={false} />
                   </LineChart>
                 </ResponsiveContainer>
