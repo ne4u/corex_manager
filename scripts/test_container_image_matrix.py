@@ -15,6 +15,7 @@ sys.modules[spec.name] = matrix
 spec.loader.exec_module(matrix)
 
 ALL_IMAGES = {image.key for image in matrix.IMAGES}
+ALL_MODULES = {module.key for module in matrix.HAPROXY_MODULES}
 
 
 class ImpactedImagesTests(unittest.TestCase):
@@ -76,6 +77,7 @@ class ImpactedImagesTests(unittest.TestCase):
     def test_haproxy_inputs_impact_corex_only(self):
         cases = [
             "haproxy/Dockerfile",
+            "haproxy/module.Dockerfile",
             "haproxy/entrypoint.sh",
             "haproxy/keepalived_notify.sh",
             "haproxy/lua/ja4.lua",
@@ -155,6 +157,98 @@ class ImpactedImagesTests(unittest.TestCase):
         self.assertEqual(self.impacted(["scripts/container_image_matrix.py"], "publish"), ALL_IMAGES)
 
 
+class ImpactedModulesTests(unittest.TestCase):
+    def impacted(self, files, workflow="ci"):
+        return set(matrix.impacted_modules(files, workflow))
+
+    def test_docs_only_change_impacts_no_modules(self):
+        self.assertEqual(self.impacted(["README.md", "docs/deployment.md"]), set())
+
+    def test_module_source_impacts_only_its_own_module(self):
+        cases = {
+            "haproxy/geoip2/src/lib.rs": {"mod-geoip2"},
+            "haproxy/geoip2/Cargo.lock": {"mod-geoip2"},
+            "haproxy/compression/module/src/lib.rs": {"mod-compression"},
+            "haproxy/resp_transform/src/lib.rs": {"mod-resp-transform"},
+            "haproxy/api-armor/graphql/src/lib.rs": {"mod-api-armor"},
+            "haproxy/img_2_webp/src/lib.rs": {"mod-img-2-webp"},
+            "haproxy/req_fp/module/src/lib.rs": {"mod-req-fp"},
+        }
+        for path, expected in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(self.impacted([path]), expected)
+
+    def test_module_lua_loaders_impact_corex_but_not_module_artifacts(self):
+        cases = [
+            "haproxy/compression/lua/compress.lua",
+            "haproxy/resp_transform/lua/resp_transform.lua",
+            "haproxy/img_2_webp/lua/img_2_webp.lua",
+            "haproxy/req_fp/lua/req_fp.lua",
+        ]
+        for path in cases:
+            with self.subTest(path=path):
+                self.assertEqual(self.impacted([path]), set())
+
+    def test_module_non_build_files_impact_no_modules(self):
+        cases = [
+            "haproxy/geoip2/README.md",
+            "haproxy/geoip2/LICENSE",
+            "haproxy/img_2_webp/tests/test_conversion.rs",
+            "haproxy/disk_cache/src/lib.rs",
+            "haproxy/haproxy.cfg",
+        ]
+        for path in cases:
+            with self.subTest(path=path):
+                self.assertEqual(self.impacted([path]), set())
+
+    def test_module_dockerfile_impacts_all_modules(self):
+        self.assertEqual(self.impacted(["haproxy/module.Dockerfile"]), ALL_MODULES)
+
+    def test_haproxy_dockerfile_impacts_no_modules(self):
+        self.assertEqual(self.impacted(["haproxy/Dockerfile"]), set())
+
+    def test_root_dockerignore_impacts_all_modules(self):
+        self.assertEqual(self.impacted([".dockerignore"]), ALL_MODULES)
+
+    def test_pipeline_inputs_impact_all_modules(self):
+        self.assertEqual(self.impacted(["scripts/container_image_matrix.py"], "ci"), ALL_MODULES)
+        self.assertEqual(self.impacted([".github/workflows/publish-images.yml"], "publish"), ALL_MODULES)
+        self.assertEqual(self.impacted([".github/workflows/publish-images.yml"], "ci"), set())
+
+    def test_none_fails_closed_to_all_modules(self):
+        self.assertEqual(self.impacted(None), ALL_MODULES)
+
+    def test_two_modules_from_one_change(self):
+        self.assertEqual(
+            self.impacted(["haproxy/geoip2/src/lib.rs", "haproxy/req_fp/Cargo.toml"]),
+            {"mod-geoip2", "mod-req-fp"},
+        )
+
+
+class ModuleMatrixRowsTests(unittest.TestCase):
+    def test_no_impacts_builds_nothing_and_copies_everything(self):
+        build_rows, publish_rows = matrix.module_matrix_rows([])
+        self.assertEqual(build_rows, [])
+        self.assertEqual(len(publish_rows), len(matrix.HAPROXY_MODULES))
+        self.assertEqual({row["action"] for row in publish_rows}, {"copy"})
+
+    def test_impacted_module_rows_are_build_and_others_copy(self):
+        build_rows, publish_rows = matrix.module_matrix_rows(["mod-geoip2"])
+        self.assertEqual([row["name"] for row in build_rows], ["mod-geoip2"])
+        actions = {row["name"]: row["action"] for row in publish_rows}
+        self.assertEqual(actions["mod-geoip2"], "build")
+        self.assertEqual(actions["mod-req-fp"], "copy")
+
+    def test_module_rows_contain_build_metadata(self):
+        build_rows, _ = matrix.module_matrix_rows(["mod-api-armor"])
+        row = build_rows[0]
+        self.assertEqual(row["image"], "corex-haproxy-mod-api-armor")
+        self.assertEqual(row["context"], ".")
+        self.assertEqual(row["file"], "haproxy/module.Dockerfile")
+        self.assertEqual(row["module"], "api-armor")
+        self.assertEqual(row["module_pkg"], "haproxy-api-armor-module")
+
+
 class MatrixRowsTests(unittest.TestCase):
     def test_no_impacts_builds_nothing_and_copies_everything(self):
         build_rows, publish_rows = matrix.matrix_rows([])
@@ -180,6 +274,28 @@ class MatrixRowsTests(unittest.TestCase):
         self.assertEqual(row["file"], "frontend/Dockerfile")
         self.assertIn("context", publish_rows[1])
         self.assertIn("file", publish_rows[1])
+
+    def test_corex_publish_row_carries_module_image_build_args(self):
+        _, publish_rows = matrix.matrix_rows(["corex"], module_tag="0123456789ab")
+        corex_row = next(row for row in publish_rows if row["name"] == "corex")
+        args = dict(
+            line.split("=", 1) for line in corex_row["build_args"].splitlines()
+        )
+        self.assertEqual(
+            args["GEOIP2_MODULE_IMAGE"],
+            "ghcr.io/ne4u/corex-haproxy-mod-geoip2:0123456789ab",
+        )
+        self.assertEqual(
+            args["REQ_FP_MODULE_IMAGE"],
+            "ghcr.io/ne4u/corex-haproxy-mod-req-fp:0123456789ab",
+        )
+        self.assertEqual(len(args), len(matrix.HAPROXY_MODULES))
+
+    def test_non_corex_publish_rows_have_no_build_args(self):
+        _, publish_rows = matrix.matrix_rows(["api"], module_tag="0123456789ab")
+        for row in publish_rows:
+            if row["name"] != "corex":
+                self.assertNotIn("build_args", row)
 
 
 if __name__ == "__main__":

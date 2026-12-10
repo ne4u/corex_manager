@@ -18,7 +18,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       # Recommended repository setup for fully automatic CI on update PRs:
       # create a PAT or GitHub App token with contents and pull-request write

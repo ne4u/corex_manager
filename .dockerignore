@@ -41,8 +41,9 @@ frontend/dist
 frontend/build
 *.egg-info/
 
-# Rust build artifacts. haproxy/Dockerfile does `COPY haproxy/<crate>/ ./` into
-# the alpine Rust builder stages, so a host-arch target/ dir would be copied in
+# Rust build artifacts. haproxy/Dockerfile and haproxy/module.Dockerfile do
+# `COPY haproxy/<crate>/ ./` into the alpine Rust builder stages, so a
+# host-arch target/ dir would be copied in
 # for nothing — ~2.3 GB of build context across the six crates.
 **/target/
 

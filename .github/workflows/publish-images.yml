@@ -35,11 +35,12 @@ jobs:
     outputs:
       any: ${{ steps.detect.outputs.any }}
       publish_matrix: ${{ steps.detect.outputs.publish_matrix }}
+      module_publish_matrix: ${{ steps.detect.outputs.module_publish_matrix }}
       short_sha: ${{ steps.detect.outputs.short_sha }}
       previous_short_sha: ${{ steps.detect.outputs.previous_short_sha }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Test container image classifier
         run: python3 scripts/test_container_image_matrix.py
@@ -48,29 +49,33 @@ jobs:
         id: detect
         run: python3 scripts/container_image_matrix.py --workflow publish
 
-  build:
-    name: Publish ${{ matrix.image }}
+  modules:
+    name: Publish module ${{ matrix.image }}
     runs-on: ubuntu-latest
     needs: container-changes
-    if: github.event_name != 'schedule' && needs.container-changes.outputs.publish_matrix != '[]'
+    # Publishes the scratch Rust-module artifact images
+    # (corex-haproxy-mod-*, each containing only /module.so). They run before
+    # the service-image job so the corex build can consume them via
+    # *_MODULE_IMAGE build args instead of recompiling all six workspaces.
+    if: github.event_name != 'schedule' && needs.container-changes.outputs.module_publish_matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.container-changes.outputs.publish_matrix) }}
+        include: ${{ fromJSON(needs.container-changes.outputs.module_publish_matrix) }}
     steps:
       - name: Checkout
         if: matrix.action == 'build'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up QEMU
         if: matrix.action == 'build'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -109,15 +114,137 @@ jobs:
 
       - name: Checkout for fallback build
         if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up QEMU for fallback build
         if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@v4
 
       - name: Set up Docker Buildx for fallback build
         if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
+
+      - name: Copy forward unchanged image
+        if: matrix.action == 'copy' && steps.previous.outputs.available == 'true'
+        env:
+          IMAGE: ghcr.io/ne4u/${{ matrix.image }}
+          CURRENT_TAG: ${{ steps.meta.outputs.short_sha }}
+          PREVIOUS_TAG: ${{ steps.meta.outputs.previous_short_sha }}
+        run: |
+          set -euo pipefail
+          source="$IMAGE:$PREVIOUS_TAG"
+          target="$IMAGE:$CURRENT_TAG"
+
+          echo "Copying $source to $target and $IMAGE:main without rebuilding"
+          docker buildx imagetools create \
+            --tag "$target" \
+            --tag "$IMAGE:main" \
+            "$source"
+
+          source_digest=$(docker buildx imagetools inspect "$source" --format '{{json .Manifest.Digest}}' | jq -r .)
+          target_digest=$(docker buildx imagetools inspect "$target" --format '{{json .Manifest.Digest}}' | jq -r .)
+          if [ "$source_digest" != "$target_digest" ]; then
+            echo "Copied digest mismatch: source=$source_digest target=$target_digest" >&2
+            exit 1
+          fi
+          echo "Copied digest verified: $target_digest"
+
+      - name: Build and push multi-arch module image
+        if: matrix.action == 'build' || (matrix.action == 'copy' && steps.previous.outputs.available != 'true')
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.file }}
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: true
+          build-args: |
+            MODULE=${{ matrix.module }}
+            MODULE_PKG=${{ matrix.module_pkg }}
+          tags: |
+            ghcr.io/ne4u/${{ matrix.image }}:${{ steps.meta.outputs.short_sha }}
+            ghcr.io/ne4u/${{ matrix.image }}:main
+          cache-from: type=gha,scope=publish-${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=publish-${{ matrix.image }}
+
+      - name: Verify multi-arch manifest
+        if: matrix.action == 'build' || (matrix.action == 'copy' && steps.previous.outputs.available != 'true')
+        run: |
+          docker buildx imagetools inspect \
+            "ghcr.io/ne4u/${{ matrix.image }}:${{ steps.meta.outputs.short_sha }}"
+
+  build:
+    name: Publish ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    needs:
+      - container-changes
+      - modules
+    if: github.event_name != 'schedule' && needs.container-changes.outputs.publish_matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.container-changes.outputs.publish_matrix) }}
+    steps:
+      - name: Checkout
+        if: matrix.action == 'build'
+        uses: actions/checkout@v6
+
+      - name: Set up QEMU
+        if: matrix.action == 'build'
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Compute image tags
+        id: meta
+        env:
+          PREVIOUS_SHORT_SHA: ${{ needs.container-changes.outputs.previous_short_sha }}
+        run: |
+          echo "short_sha=${GITHUB_SHA:0:12}" >> "$GITHUB_OUTPUT"
+          echo "previous_short_sha=$PREVIOUS_SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Inspect previous image tag
+        if: matrix.action == 'copy'
+        id: previous
+        env:
+          IMAGE: ghcr.io/ne4u/${{ matrix.image }}
+          PREVIOUS_TAG: ${{ needs.container-changes.outputs.previous_short_sha }}
+        run: |
+          available=false
+          source="$IMAGE:$PREVIOUS_TAG"
+
+          if [ -z "$PREVIOUS_TAG" ]; then
+            echo "No previous commit tag is available; fallback build required."
+          elif ! raw=$(docker buildx imagetools inspect "$source" --raw 2>/dev/null); then
+            echo "Previous image $source is missing; fallback build required."
+          elif ! printf '%s' "$raw" | jq -e '[.manifests[]?.platform | select(.os == "linux") | .architecture] | (index("amd64") != null and index("arm64") != null)' >/dev/null; then
+            echo "Previous image $source is not a valid linux/amd64+linux/arm64 index; fallback build required."
+          else
+            available=true
+            echo "Previous image $source is valid; copying it forward."
+          fi
+
+          echo "available=$available" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout for fallback build
+        if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
+        uses: actions/checkout@v6
+
+      - name: Set up QEMU for fallback build
+        if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
+        uses: docker/setup-qemu-action@v4
+
+      - name: Set up Docker Buildx for fallback build
+        if: matrix.action == 'copy' && steps.previous.outputs.available != 'true'
+        uses: docker/setup-buildx-action@v4
 
       - name: Copy forward unchanged image
         if: matrix.action == 'copy' && steps.previous.outputs.available == 'true'
@@ -152,13 +279,18 @@ jobs:
       # the amd64-only PR-validation cache used by ci.yml.
       - name: Build and push multi-arch image
         if: matrix.action == 'build' || (matrix.action == 'copy' && steps.previous.outputs.available != 'true')
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
         with:
           context: ${{ matrix.context }}
           file: ${{ matrix.file }}
           platforms: linux/amd64,linux/arm64
           push: true
           provenance: true
+          # Only the corex row carries build_args: it points the
+          # *_MODULE_IMAGE args at the module artifact images the `modules`
+          # job just published/copied forward for this SHA, so corex
+          # re-assembles without recompiling the Rust workspaces.
+          build-args: ${{ matrix.build_args }}
           tags: |
             ghcr.io/ne4u/${{ matrix.image }}:${{ steps.meta.outputs.short_sha }}
             ghcr.io/ne4u/${{ matrix.image }}:main
@@ -188,7 +320,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for pkg in corex-api corex-haproxy corex-frontend corex-mcp-gateway-rs corex-mcp-server; do
+          for pkg in corex-api corex-haproxy corex-frontend corex-mcp-gateway-rs corex-mcp-server \
+              corex-haproxy-mod-geoip2 corex-haproxy-mod-compression corex-haproxy-mod-resp-transform \
+              corex-haproxy-mod-api-armor corex-haproxy-mod-img-2-webp corex-haproxy-mod-req-fp; do
             echo "== $pkg =="
             ids=$(
               gh api --paginate "/user/packages/container/$pkg/versions" 2>/dev/null |

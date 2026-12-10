@@ -32,6 +32,33 @@ class ContainerImage:
         }
 
 
+@dataclass(frozen=True)
+class HaproxyModule:
+    """A Rust Lua module published as a scratch artifact image.
+
+    The corex-haproxy image consumes these via *_MODULE_IMAGE build args
+    (see haproxy/Dockerfile); building each module separately lets the
+    pipeline recompile only the module whose sources changed instead of
+    all six inside the monolithic image build.
+    """
+
+    key: str
+    image: str
+    tree: str
+    pkg: str
+    image_arg: str
+
+    def matrix_entry(self) -> dict[str, str]:
+        return {
+            "name": self.key,
+            "image": self.image,
+            "context": ".",
+            "file": "haproxy/module.Dockerfile",
+            "module": self.tree,
+            "module_pkg": self.pkg,
+        }
+
+
 IMAGES = (
     ContainerImage("api", "corex-api", ".", "backend/Dockerfile"),
     ContainerImage("frontend", "corex-frontend", "frontend", "frontend/Dockerfile"),
@@ -43,17 +70,23 @@ IMAGE_BY_KEY = {image.key: image for image in IMAGES}
 ROOT_CONTEXT_IMAGE_KEYS = {"api", "corex", "mcp-server"}
 ZERO_SHA = "0" * 40
 SHA_RE = re.compile(r"[0-9a-fA-F]{40}\Z")
+GHCR_REGISTRY = "ghcr.io/ne4u"
 
-HAPROXY_MODULE_TREES = (
-    "geoip2",
-    "compression",
-    "resp_transform",
-    "api-armor",
-    "img_2_webp",
-    "req_fp",
+HAPROXY_MODULES = (
+    HaproxyModule("mod-geoip2", "corex-haproxy-mod-geoip2", "geoip2", "haproxy-geoip2-module", "GEOIP2_MODULE_IMAGE"),
+    HaproxyModule("mod-compression", "corex-haproxy-mod-compression", "compression", "haproxy-compression-module", "COMPRESSION_MODULE_IMAGE"),
+    HaproxyModule("mod-resp-transform", "corex-haproxy-mod-resp-transform", "resp_transform", "haproxy_resp_transform_module", "RESP_TRANSFORM_MODULE_IMAGE"),
+    HaproxyModule("mod-api-armor", "corex-haproxy-mod-api-armor", "api-armor", "haproxy-api-armor-module", "API_ARMOR_MODULE_IMAGE"),
+    HaproxyModule("mod-img-2-webp", "corex-haproxy-mod-img-2-webp", "img_2_webp", "haproxy-img-2-webp-module", "IMG_2_WEBP_MODULE_IMAGE"),
+    HaproxyModule("mod-req-fp", "corex-haproxy-mod-req-fp", "req_fp", "haproxy-req-fp-module", "REQ_FP_MODULE_IMAGE"),
 )
+MODULE_BY_TREE = {module.tree: module for module in HAPROXY_MODULES}
+MODULE_DOCKERFILE = "haproxy/module.Dockerfile"
+
+HAPROXY_MODULE_TREES = tuple(module.tree for module in HAPROXY_MODULES)
 HAPROXY_EXACT_INPUTS = {
     "haproxy/Dockerfile",
+    MODULE_DOCKERFILE,
     "haproxy/entrypoint.sh",
     "haproxy/keepalived_notify.sh",
     "haproxy/lua/ja4.lua",
@@ -144,6 +177,27 @@ def haproxy_module_input(path: str) -> bool:
     return False
 
 
+def haproxy_module_build_input(path: str, tree: str) -> bool:
+    """Whether a path changes the compiled .so of one module artifact image.
+
+    Stricter than haproxy_module_input: lua/ loader scripts are final-image
+    inputs of corex but never change the compiled cdylib, and tests/ are
+    likewise compile-irrelevant.
+    """
+    prefix = f"haproxy/{tree}/"
+    if not path.startswith(prefix):
+        return False
+    if root_context_excluded(path):
+        return False
+    rel = path.removeprefix(prefix)
+    if rel in HAPROXY_MODULE_NON_INPUTS:
+        return False
+    parts = rel.split("/")
+    if parts[0] in {"tests", "lua"}:
+        return False
+    return True
+
+
 def is_corex_input(path: str) -> bool:
     return path in HAPROXY_EXACT_INPUTS or haproxy_module_input(path)
 
@@ -173,6 +227,29 @@ def is_pipeline_input(path: str, workflow: str) -> bool:
     if workflow == "publish" and path == ".github/workflows/publish-images.yml":
         return True
     return False
+
+
+def impacted_modules(changed_files: list[str] | None, workflow: str) -> list[str]:
+    """Return impacted module artifact keys in stable HAPROXY_MODULES order.
+
+    changed_files=None fails closed to all modules, matching impacted_images.
+    """
+    if changed_files is None:
+        return [module.key for module in HAPROXY_MODULES]
+
+    impacted: set[str] = set()
+    for raw_path in changed_files:
+        path = raw_path.removeprefix("./")
+        if not path:
+            continue
+        if is_pipeline_input(path, workflow) or path in {".dockerignore", MODULE_DOCKERFILE}:
+            impacted.update(module.key for module in HAPROXY_MODULES)
+            continue
+        for module in HAPROXY_MODULES:
+            if haproxy_module_build_input(path, module.tree):
+                impacted.add(module.key)
+
+    return [module.key for module in HAPROXY_MODULES if module.key in impacted]
 
 
 def impacted_images(changed_files: list[str] | None, workflow: str) -> list[str]:
@@ -207,13 +284,32 @@ def impacted_images(changed_files: list[str] | None, workflow: str) -> list[str]
     return [image.key for image in IMAGES if image.key in impacted]
 
 
-def matrix_rows(impacted_keys: list[str]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+def matrix_rows(impacted_keys: list[str], module_tag: str = "") -> tuple[list[dict[str, str]], list[dict[str, str]]]:
     impacted = set(impacted_keys)
     build_rows = [image.matrix_entry() for image in IMAGES if image.key in impacted]
     publish_rows = []
     for image in IMAGES:
         row = image.matrix_entry()
         row["action"] = "build" if image.key in impacted else "copy"
+        if image.key == "corex" and module_tag:
+            # The publish build consumes the just-published module artifact
+            # images; ci.yml intentionally leaves this unset so the corex
+            # build exercises the in-file *-local compile stages.
+            row["build_args"] = "\n".join(
+                f"{module.image_arg}={GHCR_REGISTRY}/{module.image}:{module_tag}"
+                for module in HAPROXY_MODULES
+            )
+        publish_rows.append(row)
+    return build_rows, publish_rows
+
+
+def module_matrix_rows(impacted_module_keys: list[str]) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
+    impacted = set(impacted_module_keys)
+    build_rows = [module.matrix_entry() for module in HAPROXY_MODULES if module.key in impacted]
+    publish_rows = []
+    for module in HAPROXY_MODULES:
+        row = module.matrix_entry()
+        row["action"] = "build" if module.key in impacted else "copy"
         publish_rows.append(row)
     return build_rows, publish_rows
 
@@ -289,6 +385,8 @@ def write_outputs(
     impacted_keys: list[str],
     build_rows: list[dict[str, str]],
     publish_rows: list[dict[str, str]],
+    module_build_rows: list[dict[str, str]],
+    module_publish_rows: list[dict[str, str]],
     head_sha: str,
     previous_sha: str | None,
 ) -> None:
@@ -296,6 +394,8 @@ def write_outputs(
         f"any={'true' if impacted_keys else 'false'}",
         f"build_matrix={compact_json(build_rows)}",
         f"publish_matrix={compact_json(publish_rows)}",
+        f"module_build_matrix={compact_json(module_build_rows)}",
+        f"module_publish_matrix={compact_json(module_publish_rows)}",
         f"short_sha={head_sha[:12] if valid_sha(head_sha) else ''}",
         f"previous_short_sha={previous_sha[:12] if valid_sha(previous_sha) else ''}",
     ]
@@ -317,13 +417,27 @@ def main() -> int:
     payload = read_event_payload()
     changed_files = changed_files_from_git(event_name, payload, head_sha)
     impacted_keys = impacted_images(changed_files, args.workflow)
-    build_rows, publish_rows = matrix_rows(impacted_keys)
+    impacted_module_keys = impacted_modules(changed_files, args.workflow)
+    module_tag = head_sha[:12] if valid_sha(head_sha) else "main"
+    build_rows, publish_rows = matrix_rows(impacted_keys, module_tag)
+    module_build_rows, module_publish_rows = module_matrix_rows(impacted_module_keys)
 
     copied_keys = [row["name"] for row in publish_rows if row["action"] == "copy"]
+    copied_module_keys = [row["name"] for row in module_publish_rows if row["action"] == "copy"]
     print(f"Impacted container images: {', '.join(impacted_keys) if impacted_keys else 'none'}")
     print(f"Copy-forward container images: {', '.join(copied_keys) if copied_keys else 'none'}")
+    print(f"Impacted module artifacts: {', '.join(impacted_module_keys) if impacted_module_keys else 'none'}")
+    print(f"Copy-forward module artifacts: {', '.join(copied_module_keys) if copied_module_keys else 'none'}")
 
-    write_outputs(impacted_keys, build_rows, publish_rows, head_sha, comparison_base(event_name, payload))
+    write_outputs(
+        impacted_keys,
+        build_rows,
+        publish_rows,
+        module_build_rows,
+        module_publish_rows,
+        head_sha,
+        comparison_base(event_name, payload),
+    )
     return 0
 
 
