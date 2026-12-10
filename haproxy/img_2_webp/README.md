@@ -64,11 +64,13 @@ The `filter lua.img_2_webp` directive supports the following options:
 | `max_dim:` | Maximum image dimension (width or height in pixels). Larger images pass through. | 4096 |
 | `type:` | Comma-separated source MIME-type prefixes eligible for conversion. | image/jpeg,image/png,image/gif |
 
-### FCGI Limitation
+### FCGI backends
 
-Lua filters cannot coexist with `use-fcgi-app` due to HAProxy 3.4's
-`fcgi_flt_check` bug. Image conversion is skipped (with a warning comment)
-for FCGI backends, same as compression and response transforms.
+Lua filters work alongside `use-fcgi-app` (the HAProxy `fcgi_flt_check`
+bug that prevented this was fixed upstream). When the filter is emitted for
+an FCGI backend, an explicit `filter fcgi-app` declaration is emitted first —
+required on HAProxy < 3.5 and harmless on newer versions. Same applies to
+compression and response transforms.
 
 ## License
 

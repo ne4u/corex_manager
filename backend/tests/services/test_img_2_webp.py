@@ -133,15 +133,16 @@ def test_img_2_webp_not_emitted_for_tcp_backend(db):
     assert "filter lua.img_2_webp" not in cfg
 
 
-def test_img_2_webp_skipped_for_fcgi_backend(db):
-    """FCGI backends skip image conversion (HAProxy 3.4 fcgi_flt_check bug)."""
+def test_img_2_webp_emitted_for_fcgi_backend(db):
+    """FCGI backends emit the image conversion filter, preceded by an explicit
+    `filter fcgi-app` declaration (required before HAProxy 3.5)."""
     fcgi_app = make_fcgi_app(db)
     backend = make_backend(db, fcgi_app_id=fcgi_app.id)
     backend.options = {"img_2_webp_enabled": True}
     make_server(db, backend.id)
     cfg = haproxy.generate_config(db, img_2_webp_enabled_override=True)
-    assert "filter lua.img_2_webp" not in cfg
-    assert "img_2_webp: skipped for FCGI backend" in cfg
+    assert "filter lua.img_2_webp" in cfg
+    assert "filter fcgi-app" in cfg
 
 
 def test_global_section_loads_module_when_enabled(db):

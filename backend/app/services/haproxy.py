@@ -1558,7 +1558,6 @@ def _matches_backend(entity, backend: Backend) -> bool:
 def _emit_compression_filter(
     backend: Backend,
     compression_enabled: bool,
-    has_fcgi: bool = False,
 ) -> list[str]:
     """Emit HAProxy filter directives for per-backend response compression.
 
@@ -1580,11 +1579,6 @@ def _emit_compression_filter(
     algorithms (e.g. zstd for APIs, brotli for static content, none for
     streaming). HAProxy processes filters declared in backend sections for all
     traffic routed to that backend.
-
-    When ``has_fcgi`` is True, brotli/zstd (Lua-based) compression is skipped
-    because HAProxy 3.4's fcgi_flt_check rejects Lua filters alongside
-    use-fcgi-app (same bug as resp_transform). Native gzip/deflate compression
-    is unaffected (it's in HAProxy's allowlist alongside cache).
     """
     opts = backend.options or {}
     algorithm = _safe_token(str(opts.get("compression_algorithm", ""))).lower()
@@ -1614,14 +1608,6 @@ def _emit_compression_filter(
         return lines
 
     if algorithm in ("brotli", "zstd") and compression_enabled:
-        if has_fcgi:
-            # Lua-based compression (lua.compress) cannot coexist with
-            # use-fcgi-app due to HAProxy 3.4's fcgi_flt_check bug.
-            lines.append(
-                f"    # compression: {algorithm} skipped for FCGI backend"
-                f" (HAProxy 3.4 fcgi_flt_check rejects Lua filters alongside use-fcgi-app)"
-            )
-            return lines
         if algorithm == "brotli":
             args = ["br", f"quality:{max(0, min(11, quality))}", f"window:{max(10, min(24, window))}"]
         else:
@@ -1670,7 +1656,6 @@ def _img_2_webp_max_buffer() -> int:
 def _emit_img_2_webp_filter(
     backend: Backend,
     img_2_webp_enabled: bool,
-    has_fcgi: bool = False,
 ) -> list[str]:
     """Emit HAProxy filter directives for per-backend image-to-WebP conversion.
 
@@ -1694,10 +1679,6 @@ def _emit_img_2_webp_filter(
     needed. Converted responses include ``Vary: Accept`` so HAProxy's native
     memory cache and Varnish disk cache create separate entries for WebP vs
     original.
-
-    When ``has_fcgi`` is True, the Lua filter is skipped because HAProxy 3.4's
-    fcgi_flt_check rejects Lua filters alongside use-fcgi-app (same bug as
-    compression and resp_transform).
     """
     opts = backend.options or {}
     if not opts.get("img_2_webp_enabled", False):
@@ -1708,14 +1689,6 @@ def _emit_img_2_webp_filter(
         # emit a comment so the config is valid but conversion is skipped.
         lines: list[str] = [f"    # img_2_webp: enabled for this backend but module not enabled in Global Options"]
         return lines
-
-    if has_fcgi:
-        # Lua-based image conversion cannot coexist with use-fcgi-app due to
-        # HAProxy 3.4's fcgi_flt_check bug (same as compression/resp_transform).
-        return [
-            f"    # img_2_webp: skipped for FCGI backend"
-            f" (HAProxy 3.4 fcgi_flt_check rejects Lua filters alongside use-fcgi-app)"
-        ]
 
     quality = int(
         opts.get("img_2_webp_quality", settings.IMG_2_WEBP_DEFAULT_QUALITY) or settings.IMG_2_WEBP_DEFAULT_QUALITY
@@ -3722,20 +3695,6 @@ def generate_backend(
 
     fcgi_app_name = _fcgi_app_name_for_backend(db, backend.fcgi_app_id)
 
-    # Response transform filter compatibility with FCGI backends:
-    #
-    # HAProxy 3.4's fcgi_flt_check() (src/fcgi-app.c) rejects ANY non-cache/
-    # non-compression filter in the same backend as use-fcgi-app, regardless of
-    # whether an explicit `filter fcgi-app` is declared. This is a bug — the
-    # cache filter's check (cache_store_check in src/cache.c) properly uses a
-    # CACHE_FLT_F_IMPLICIT_DECL flag to only reject implicit declarations, but
-    # the fcgi-app check is missing this flag check. The HAProxy documentation
-    # says an explicit `filter fcgi-app` should suffice, but the code doesn't
-    # match the docs.
-    #
-    # As a workaround, when a backend uses FCGI and has resp_transform rules,
-    # we skip the resp_transform filter and emit a warning comment. The FCGI
-    # backend works normally; response transforms are simply not applied.
     from . import resp_transform as _rt_svc
 
     # Check for user-defined transform rules OR beacon injection rules.
@@ -3746,17 +3705,9 @@ def generate_backend(
     _backend_has_beacon = _beacon_active and (not _beacon_backend_ids or backend.id in _beacon_backend_ids)
     rt_has_rules = effective_mode == "http" and (_rt_svc._matches_backend_any(db, backend) or _backend_has_beacon)
     rt_will_emit = rt_has_rules and resp_transform_enabled
-    fcgi_blocks_rt = bool(fcgi_app_name) and rt_will_emit
 
     if fcgi_app_name:
         lines.append(f"    use-fcgi-app {fcgi_app_name}")
-
-    if fcgi_blocks_rt:
-        lines.append(
-            f"    # WARNING: resp_transform rules exist for this backend but cannot be"
-            f" applied because HAProxy 3.4 does not allow Lua filters alongside"
-            f" use-fcgi-app (fcgi_flt_check bug — missing implicit/explicit flag)."
-        )
 
     algorithm = _safe_token(backend.algorithm)
     balance_args = _safe_token(backend.balance_args) if backend.balance_args else ""
@@ -3986,17 +3937,23 @@ def generate_backend(
     # compression compresses the transformed output. Filter ordering:
     # cache → resp_transform → compression.
     #
-    # NOTE: resp_transform is skipped for FCGI backends due to HAProxy 3.4's
-    # fcgi_flt_check bug (see comment above). brotli/zstd compression (lua.compress)
-    # is also a Lua filter and has the same limitation with FCGI backends.
+    # NOTE: when a backend uses use-fcgi-app and emits filters other than
+    # cache/native compression, HAProxy requires an explicit `filter fcgi-app`
+    # declaration (enforced by fcgi_flt_check before HAProxy 3.5; on 3.5+ the
+    # implicit declaration is sufficient, but emitting the explicit line keeps
+    # generated configs valid on all supported versions).
     if effective_mode == "http":
+        comp_lines = _emit_compression_filter(backend, compression_enabled)
+        ic_lines = _emit_img_2_webp_filter(backend, img_2_webp_enabled)
+        emits_lua_filter = rt_will_emit or any("filter lua." in l for l in comp_lines + ic_lines)
+        if fcgi_app_name and emits_lua_filter:
+            lines.append(f"    filter fcgi-app {fcgi_app_name}")
         # Response transform filter — replace/inject/mask response body content.
         # Uses the haproxy-resp-transform Rust Lua module (loaded globally when
         # resp_transform_enabled is true). Reads per-backend JSON config from
         # data/resp-transform/{backend_name}.json (written by write_resp_transform_files).
-        # Skipped for FCGI backends (fcgi_blocks_rt).
         if rt_has_rules:
-            if rt_will_emit and not fcgi_blocks_rt:
+            if rt_will_emit:
                 rt_config_path = os.path.join(settings.RESP_TRANSFORM_DIR, f"{_safe_path_name(backend.name)}.json")
                 lines.append(f"    filter lua.resp_transform file:{rt_config_path}")
                 # Strip Accept-Encoding so the origin sends uncompressed content.
@@ -4028,14 +3985,11 @@ def generate_backend(
                     )
             elif not resp_transform_enabled:
                 lines.append("    # resp_transform: rules exist but module not enabled in Global Options")
-            # When fcgi_blocks_rt is True, the warning comment was already emitted above
-        comp_lines = _emit_compression_filter(backend, compression_enabled, has_fcgi=bool(fcgi_app_name))
         lines.extend(comp_lines)
         # Image conversion filter (on-the-fly JPEG/PNG/GIF to WebP). Emitted
         # after compression so WebP output (already compressed) is not
         # re-compressed. The compression filter's content-type check excludes
         # image/webp by default (image/ is not in the default content_types).
-        ic_lines = _emit_img_2_webp_filter(backend, img_2_webp_enabled, has_fcgi=bool(fcgi_app_name))
         lines.extend(ic_lines)
 
     # Emit use-server directives AFTER all http-request rules and filters.
