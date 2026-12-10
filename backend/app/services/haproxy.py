@@ -217,8 +217,9 @@ def _rate_key_track_expr(rate_key: str, rate_header: str | None = None) -> str:
       - user_id   → req.hdr(<rate_header or X-User-ID>)
       - header    → req.hdr(<rate_header or X-API-Key>)
       - path      → path
-      - asn       → src,map_ip(<asn_map>) or src,lua.geoip2-lookup-asn(...)
-                    (falls back to src if no ASN lookup is available)
+      - asn       → var(txn.geo_asn) (Rust Lua module) or src,geoip2(<asn_db>,...)
+                    or src,map_ip(<asn_map>) (falls back to src if no ASN
+                    lookup is available)
 
     Returns "src" for unknown/empty keys so callers can treat non-"src"
     expressions as requiring a string-type stick table.
@@ -233,9 +234,11 @@ def _rate_key_track_expr(rate_key: str, rate_header: str | None = None) -> str:
     if rk == "path":
         return "path"
     if rk == "asn":
-        # Tier 1: Rust Lua module (covers all fields, no geoip2 build dep)
+        # Tier 1: Rust Lua module — read the var populated once per request
+        # by lua.geoip2_capture (emitted before the track-sc* lines) instead
+        # of running an ASN MMDB lookup per request here.
         if _geoip_lua_module_available():
-            return 'src,lua.geoip2-lookup-asn("autonomous_system_number")'
+            return "var(txn.geo_asn)"
         # Tier 2: native geoip2 converter
         if _haproxy_supports_geoip2() and os.path.exists(settings.ASN_DB_PATH):
             asn_db = os.path.abspath(settings.ASN_DB_PATH)
@@ -712,11 +715,14 @@ def _default_json_log_fields(ja4_enabled: bool, page_protect_enabled: bool = Fal
     #   2. Native geoip2 converter — when HAProxy is built with geoip2 support
     #   3. map_ip fallback files — legacy last resort
     if _geoip_lua_module_available():
-        fields["country"] = '%[src,lua.geoip2-lookup-city(\\"country\\",\\"iso_code\\"),json]'
-        fields["asn"] = '%[src,lua.geoip2-lookup-asn(\\"autonomous_system_number\\"),json]'
-        fields["asn_org"] = '%[src,lua.geoip2-lookup-asn(\\"autonomous_system_organization\\"),json]'
-        fields["asn_network"] = '%[src,lua.geoip2-lookup-asn(\\"network\\"),json]'
-        fields["city"] = '%[src,lua.geoip2-lookup-city(\\"city\\",\\"names\\",\\"en\\"),json]'
+        # GeoIP fields read the txn.geo_* vars populated once per request by
+        # the frontend's lua.geoip2_capture action (one City + one ASN MMDB
+        # walk total) instead of re-running a lookup per field at log time.
+        fields["country"] = "%[var(txn.geo_country),json]"
+        fields["asn"] = "%[var(txn.geo_asn),json]"
+        fields["asn_org"] = "%[var(txn.geo_asn_org),json]"
+        fields["asn_network"] = "%[var(txn.geo_asn_network),json]"
+        fields["city"] = "%[var(txn.geo_city),json]"
     elif _haproxy_supports_geoip2() and os.path.exists(settings.GEOIP_DB_PATH):
         geo_db = os.path.abspath(settings.GEOIP_DB_PATH)
         fields["country"] = f"%[src,geoip2({geo_db},country.iso_code),json]"
@@ -730,9 +736,12 @@ def _default_json_log_fields(ja4_enabled: bool, page_protect_enabled: bool = Fal
             asn_map = os.path.abspath(settings.GEOIP_ASN_MAP_PATH)
             fields["asn"] = f"%[src,map_ip({asn_map}),json]"
 
-    # JA4 — only if the JA4 Lua script is loaded (ja4_enabled)
+    # JA4 — only if the JA4 Lua script is loaded (ja4_enabled). Reads the
+    # txn.ja4 var computed once per request by the frontend's
+    # set-var(txn.ja4) line — avoids re-entering the shared-state Lua lock
+    # (and re-parsing the ClientHello) at log time.
     if ja4_enabled:
-        fields["ja4"] = "%[lua.ja4_fp,json]"
+        fields["ja4"] = "%[var(txn.ja4),json]"
 
     # req_fp — always safe to reference. var(txn.req_fp) returns empty when
     # the per-frontend req_fp_capture action isn't emitted. The ,json
@@ -1245,7 +1254,10 @@ def generate_global_section(
     # "unknown fetch method 'lua.ja4_fp'" even though equivalent configs
     # validated fine in a one-shot container. The shared state imposes a
     # global Lua lock per fetch/action call, which is the acceptable price
-    # for correctness here. The Rust cdylib modules still require
+    # for correctness here. To keep the lock acquisitions minimal, every
+    # generated JA4 consumer reads txn.ja4 (populated once per request via a
+    # single set-var line) instead of calling lua.ja4_fp directly — see
+    # generate_frontend. The Rust cdylib modules still require
     # lua-load-per-thread via the combined modules.lua loader above.
     if ja4_enabled:
         lines.append("    tune.ssl.capture-buffer-size 336")
@@ -2513,14 +2525,32 @@ def generate_frontend(
         lines.append(
             '    http-request set-header X-Forwarded-Proto "http" if !{ ssl_fc } !{ hdr(X-Forwarded-Proto) -m found }'
         )
+        # Per-request metadata capture — each runs ONCE per request so all
+        # downstream consumers (request headers, rule conditions, rate-key
+        # tracking, log-format fields) read cached txn vars instead of
+        # re-running the same expensive fetch per reference.
+        # JA4 fingerprint — lua.ja4_fp runs in the shared (lua-load) Lua
+        # state behind a global lock; computing it once into txn.ja4 cuts
+        # ~8 lock acquisitions per request to 1. Skipped on non-TLS
+        # listeners — JA4 is empty there anyway (unset var reads as "").
+        if ja4_enabled and listener.ssl_enabled:
+            lines.append("    http-request set-var(txn.ja4) lua.ja4_fp")
+        # GeoIP — one City + one ASN MMDB walk (via the Rust
+        # lua.geoip2_capture action) fills every txn.geo_* var. Emitted
+        # AFTER the set-src client-IP restore above so lookups see the real
+        # client IP, and BEFORE the track-sc* lines below so `asn` rate
+        # keys can read var(txn.geo_asn).
+        if _geoip_lua_module_available():
+            lines.append("    http-request lua.geoip2_capture")
+
         # Forward the JA4 TLS fingerprint to backends so the captcha verify
         # endpoint can compute the same client-binding hash that the HAProxy
-        # Lua validation action computes. Only emitted when JA4 is enabled
-        # (the lua.ja4_fp fetch is only registered when ja4.lua is loaded).
-        # Returns empty string for plaintext listeners, which both sides
-        # handle as an empty JA4 component in the binding hash.
+        # Lua validation action computes. Reads txn.ja4 (set above when
+        # JA4 is enabled on a TLS listener); empty for plaintext listeners,
+        # which both sides handle as an empty JA4 component in the binding
+        # hash.
         if ja4_enabled:
-            lines.append('    http-request set-header X-JA4-Fingerprint "%[lua.ja4_fp]"')
+            lines.append('    http-request set-header X-JA4-Fingerprint "%[var(txn.ja4)]"')
 
         # Varnish fetch requests must not be treated like external clients:
         # they bypass force-HTTPS redirects and any listener-level redirects
@@ -2703,7 +2733,7 @@ def generate_frontend(
                 "    http-request set-var(txn.cap_cv_ua) req.fhdr(user-agent) if { var(txn.cap_cv_val) -m found }"
             )
             if ja4_enabled:
-                lines.append("    http-request set-var(txn.cap_cv_ja4) lua.ja4_fp if { var(txn.cap_cv_val) -m found }")
+                lines.append("    http-request set-var(txn.cap_cv_ja4) var(txn.ja4) if { var(txn.cap_cv_val) -m found }")
             lines.append("    http-request lua.captcha_validate_cookie if { var(txn.cap_cv_val) -m found }")
 
         # Page Protect — CSP violation report capture.
@@ -2874,18 +2904,13 @@ def generate_frontend(
                 f"    http-request set-var(txn.api_armor_listener_id) int({listener.id}) if {api_armor_condition}"
             )
 
-        # GeoIP set-vars — txn.geo_country and txn.geoip_tz are consumed by
-        # lua.risk_capture (risk scoring) and may be referenced by future
-        # features. Emitted unconditionally (not gated by req_fp or
-        # force_https) so GeoIP-based security rules and logging work on all
-        # listeners. Security rules that reference ip.geoip.* use inline
-        # src,geoip2(...) fetches directly in their ACLs, so they don't depend
-        # on these vars — but the vars are here for risk scoring and any future
-        # consumers.
-        if _geoip_lua_module_available():
-            lines.append('    http-request set-var(txn.geo_country) src,lua.geoip2-lookup-city("country","iso_code")')
-            lines.append('    http-request set-var(txn.geoip_tz) src,lua.geoip2-lookup-city("location","time_zone")')
-        elif _haproxy_supports_geoip2():
+        # GeoIP — when the Rust Lua module is used, all txn.geo_* vars are
+        # populated once per request by the lua.geoip2_capture action emitted
+        # earlier (right after the client-IP restore). Security rules that
+        # reference ip.geoip.* read those vars, and so does the log-format.
+        # On the native geoip2 tier there is no capture action, so the two
+        # vars consumed by lua.risk_capture are still set inline here.
+        if not _geoip_lua_module_available() and _haproxy_supports_geoip2():
             geo_db = os.path.abspath(settings.GEOIP_DB_PATH)
             if os.path.exists(geo_db):
                 lines.append(f"    http-request set-var(txn.geo_country) src,geoip2({geo_db},country.iso_code)")
@@ -3024,7 +3049,9 @@ def generate_frontend(
             if not _matches_listener(h, listener):
                 continue
             header_name = _safe_token(h.header)
-            header_value = _safe_header_value(h.value)
+            # lua.ja4_fp → var(txn.ja4): the fingerprint is computed once
+            # during the request phase; the var is still readable here.
+            header_value = _safe_header_value(h.value.replace("lua.ja4_fp", "var(txn.ja4)"))
             condition = _format_condition(h.condition)
             if condition:
                 # Request-phase fetches (req.hdr, path, etc.) cannot be
@@ -3746,7 +3773,11 @@ def generate_backend(
             if not _matches_backend(h, backend):
                 continue
             header_name = _safe_token(h.header)
-            header_value = _safe_header_value(h.value)
+            # lua.ja4_fp → var(txn.ja4): the fingerprint is computed once per
+            # request by the frontend's set-var(txn.ja4) line, so user header
+            # values like %[lua.ja4_fp] read the cached var instead of
+            # re-entering the shared-state Lua lock per backend header.
+            header_value = _safe_header_value(h.value.replace("lua.ja4_fp", "var(txn.ja4)"))
             condition = _format_condition(h.condition)
             if h.action in ("set", "override"):
                 lines.append(f"    http-request set-header {header_name} {header_value}{condition}")

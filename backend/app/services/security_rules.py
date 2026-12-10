@@ -79,8 +79,10 @@ _FIELD_MAP: dict[str, tuple[str, str, str]] = {
     "ip.geoip.longitude": ("src,geoip2({geo_db},location.longitude)", "request", "int"),
     # Beacon Trust (Page Protect beacon — IP trusted via stick table lookup)
     "ip.beacon_trusted": ("src,table_http_req_cnt(beacon_trust_table)", "request", "int"),
-    # JA4 (via vendored Lua script)
-    "http.request.ja4": ("lua.ja4_fp", "request", "ja4"),
+    # JA4 — reads txn.ja4, computed once per request by the frontend's
+    # set-var(txn.ja4) line (see generate_frontend). Reading the var keeps
+    # rule conditions out of the shared-state Lua lock.
+    "http.request.ja4": ("var(txn.ja4)", "request", "ja4"),
     # Response fields
     "http.response.status_code": ("status", "response", "int"),
     # --- API Armor: Request Fingerprint (req_fp v2) ---
@@ -156,24 +158,25 @@ _BOOL_FIELDS: dict[str, str] = {
     "http.request.geoip.timezone_mismatch": "var(txn.risk_fp.tz_mismatch)",
 }
 
-# JA4 fetch name (matches the Lua script's core.register_fetches call)
-_JA4_FETCH = "lua.ja4_fp"
+# JA4 fetch — the txn.ja4 var computed once per request (see comment above).
+_JA4_FETCH = "var(txn.ja4)"
 
-# GeoIP field → haproxy-geoip2 Rust Lua module converter mapping.
+# GeoIP field → txn var mapping for the haproxy-geoip2 Rust Lua module tier.
 # Used when GEOIP_LUA_MODULE_ENABLED is True (the primary GeoIP engine).
-# The converters take an IP sample + dot-path props matching the maxminddb
-# record structure: lua.geoip2-lookup-city("country","iso_code"), etc.
+# The vars are populated once per request by the frontend's
+# lua.geoip2_capture action (one City + one ASN MMDB walk total), so rule
+# conditions cost zero lookups instead of one MMDB walk per leaf.
 # Covers all 9 geoip fields — no geoip2 build dependency required.
 _GEOIP_LUA_FIELDS: dict[str, tuple[str, str, str]] = {
-    "ip.geoip.country": ('src,lua.geoip2-lookup-city("country","iso_code")', "request", "string"),
-    "ip.geoip.asnum": ('src,lua.geoip2-lookup-asn("autonomous_system_number")', "request", "string"),
-    "ip.geoip.continent": ('src,lua.geoip2-lookup-city("continent","code")', "request", "string"),
-    "ip.geoip.city": ('src,lua.geoip2-lookup-city("city","names","en")', "request", "string"),
-    "ip.geoip.region": ('src,lua.geoip2-lookup-city("subdivisions","0","iso_code")', "request", "string"),
-    "ip.geoip.postal_code": ('src,lua.geoip2-lookup-city("postal","code")', "request", "string"),
-    "ip.geoip.timezone": ('src,lua.geoip2-lookup-city("location","time_zone")', "request", "string"),
-    "ip.geoip.latitude": ('src,lua.geoip2-lookup-city("location","latitude")', "request", "string"),
-    "ip.geoip.longitude": ('src,lua.geoip2-lookup-city("location","longitude")', "request", "string"),
+    "ip.geoip.country": ("var(txn.geo_country)", "request", "string"),
+    "ip.geoip.asnum": ("var(txn.geo_asn)", "request", "string"),
+    "ip.geoip.continent": ("var(txn.geo_continent)", "request", "string"),
+    "ip.geoip.city": ("var(txn.geo_city)", "request", "string"),
+    "ip.geoip.region": ("var(txn.geo_region)", "request", "string"),
+    "ip.geoip.postal_code": ("var(txn.geo_postal)", "request", "string"),
+    "ip.geoip.timezone": ("var(txn.geoip_tz)", "request", "string"),
+    "ip.geoip.latitude": ("var(txn.geo_latitude)", "request", "string"),
+    "ip.geoip.longitude": ("var(txn.geo_longitude)", "request", "string"),
 }
 
 # Actions that set skip flags
@@ -1012,8 +1015,9 @@ def _ast_references_field(node: dict[str, Any], field: str) -> bool:
 def rules_referencing_ja4(db: Session) -> list[Any]:
     """Return enabled SecurityRules whose expression references http.request.ja4.
 
-    Used by the ja4_enabled toggle to auto-disable rules that would produce
-    a broken HAProxy config (referencing the unloaded lua.ja4_fp fetch).
+    Used by the ja4_enabled toggle to auto-disable rules that would never
+    match — when JA4 is disabled the txn.ja4 var is never populated, so
+    JA4-based conditions silently evaluate to empty.
     """
     from ..models.models import SecurityRule
 

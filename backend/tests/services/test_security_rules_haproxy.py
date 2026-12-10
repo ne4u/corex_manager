@@ -1129,7 +1129,7 @@ def test_default_json_log_format_all_string_vars_use_json_converter():
     assert '"waf_rule_ids":"%[var(txn.coraza.rule_ids),json]"' in fmt
     assert '"status_source":"%[var(txn.status_source),json]"' in fmt
     assert '"req_fp":"%[var(txn.req_fp),json]"' in fmt
-    assert '"ja4":"%[lua.ja4_fp,json]"' in fmt
+    assert '"ja4":"%[var(txn.ja4),json]"' in fmt
     # Numeric vars should NOT have ,json (they can't break JSON)
     assert '"risk_score":"%[var(txn.risk.score)]"' in fmt
     assert '"risk_rules_hit_count":"%[var(txn.risk.rules_hit_count)]"' in fmt
@@ -1255,11 +1255,12 @@ def _create_mmdb_files(tmp_path, monkeypatch):
 
 
 def test_translate_geoip_country_uses_lua_module(db, tmp_path, monkeypatch):
-    """With the Lua module enabled, country uses lua.geoip2-lookup-city."""
+    """With the Lua module enabled, country reads the txn.geo_country var."""
     _patch_geoip_lua(monkeypatch, True)
     _create_mmdb_files(tmp_path, monkeypatch)
     cond, phase = translate(parse_expression('ip.geoip.country = "US"'), db)
-    assert 'lua.geoip2-lookup-city("country","iso_code")' in cond
+    assert "var(txn.geo_country)" in cond
+    assert "lua.geoip2-lookup" not in cond
     assert "geoip2(" not in cond  # native geoip2 not used
     assert "map_ip" not in cond
     assert "-m str US" in cond
@@ -1267,43 +1268,43 @@ def test_translate_geoip_country_uses_lua_module(db, tmp_path, monkeypatch):
 
 
 def test_translate_geoip_asn_uses_lua_module(db, tmp_path, monkeypatch):
-    """With the Lua module enabled, ASN uses lua.geoip2-lookup-asn."""
+    """With the Lua module enabled, ASN reads the txn.geo_asn var."""
     _patch_geoip_lua(monkeypatch, True)
     _create_mmdb_files(tmp_path, monkeypatch)
     cond, _ = translate(parse_expression('ip.geoip.asnum = "AS12345"'), db)
-    assert 'lua.geoip2-lookup-asn("autonomous_system_number")' in cond
+    assert "var(txn.geo_asn)" in cond
     assert "geoip2(" not in cond
     assert "map_ip" not in cond
     assert "-m str AS12345" in cond
 
 
 def test_translate_geoip_city_uses_lua_module(db, tmp_path, monkeypatch):
-    """With the Lua module enabled, city uses lua.geoip2-lookup-city."""
+    """With the Lua module enabled, city reads the txn.geo_city var."""
     _patch_geoip_lua(monkeypatch, True)
     _create_mmdb_files(tmp_path, monkeypatch)
     cond, _ = translate(parse_expression('ip.geoip.city = "Berlin"'), db)
-    assert 'lua.geoip2-lookup-city("city","names","en")' in cond
+    assert "var(txn.geo_city)" in cond
     assert "geoip2(" not in cond
 
 
 def test_translate_geoip_all_fields_lua(db, tmp_path, monkeypatch):
-    """All 9 geoip fields should produce Lua converter calls when enabled."""
+    """All 9 geoip fields should read the captured txn.geo_* vars."""
     _patch_geoip_lua(monkeypatch, True)
     _create_mmdb_files(tmp_path, monkeypatch)
     test_cases = [
-        ('ip.geoip.country = "US"', "lua.geoip2-lookup-city"),
-        ('ip.geoip.asnum = "AS12345"', "lua.geoip2-lookup-asn"),
-        ('ip.geoip.continent = "EU"', "lua.geoip2-lookup-city"),
-        ('ip.geoip.city = "Berlin"', "lua.geoip2-lookup-city"),
-        ('ip.geoip.region = "CA"', "lua.geoip2-lookup-city"),
-        ('ip.geoip.postal_code = "12345"', "lua.geoip2-lookup-city"),
-        ('ip.geoip.timezone = "America/Los_Angeles"', "lua.geoip2-lookup-city"),
-        ("ip.geoip.latitude = 37", "lua.geoip2-lookup-city"),
-        ("ip.geoip.longitude = -122", "lua.geoip2-lookup-city"),
+        ('ip.geoip.country = "US"', "var(txn.geo_country)"),
+        ('ip.geoip.asnum = "AS12345"', "var(txn.geo_asn)"),
+        ('ip.geoip.continent = "EU"', "var(txn.geo_continent)"),
+        ('ip.geoip.city = "Berlin"', "var(txn.geo_city)"),
+        ('ip.geoip.region = "CA"', "var(txn.geo_region)"),
+        ('ip.geoip.postal_code = "12345"', "var(txn.geo_postal)"),
+        ('ip.geoip.timezone = "America/Los_Angeles"', "var(txn.geoip_tz)"),
+        ("ip.geoip.latitude = 37", "var(txn.geo_latitude)"),
+        ("ip.geoip.longitude = -122", "var(txn.geo_longitude)"),
     ]
-    for expr, expected_converter in test_cases:
+    for expr, expected_var in test_cases:
         cond, _ = translate(parse_expression(expr), db)
-        assert expected_converter in cond, f"Expression {expr!r} did not produce {expected_converter}: {cond}"
+        assert expected_var in cond, f"Expression {expr!r} did not produce {expected_var}: {cond}"
 
 
 def test_translate_geoip_country_in_list_uses_lua(db, tmp_path, monkeypatch):
@@ -1327,7 +1328,7 @@ def test_translate_geoip_country_in_list_uses_lua(db, tmp_path, monkeypatch):
     write_security_list_files(db)
 
     cond, _ = translate(parse_expression("ip.geoip.country in $geo:blocked-countries"), db)
-    assert "lua.geoip2-lookup-city" in cond
+    assert "var(txn.geo_country)" in cond
     assert "-f " in cond
     assert "blocked-countries.lst" in cond
 
@@ -1347,16 +1348,17 @@ def test_translate_geoip_falls_back_to_geoip2_when_lua_disabled(db, tmp_path, mo
 
 
 def test_default_json_log_format_lua_module(tmp_path, monkeypatch):
-    """Log enrichment should use Lua converters when the module is enabled."""
+    """Log enrichment should read the captured txn.geo_* vars when the module is enabled."""
     _patch_geoip_lua(monkeypatch, True)
     _create_mmdb_files(tmp_path, monkeypatch)
 
     fmt = haproxy._default_json_log_format(ja4_enabled=False)
-    assert "lua.geoip2-lookup-city" in fmt
-    assert "lua.geoip2-lookup-asn" in fmt
-    assert '"country"' in fmt
-    assert '"asn"' in fmt
-    assert '"city"' in fmt
+    assert '"country":"%[var(txn.geo_country),json]"' in fmt
+    assert '"asn":"%[var(txn.geo_asn),json]"' in fmt
+    assert '"asn_org":"%[var(txn.geo_asn_org),json]"' in fmt
+    assert '"asn_network":"%[var(txn.geo_asn_network),json]"' in fmt
+    assert '"city":"%[var(txn.geo_city),json]"' in fmt
+    assert "lua.geoip2-lookup" not in fmt
     assert "geoip2(" not in fmt  # native geoip2 not used
     assert "map_ip" not in fmt
 
@@ -1399,3 +1401,116 @@ def test_generate_global_section_lua_module(tmp_path, monkeypatch):
     assert "insecure-fork-wanted" in cfg
     # The combined loader file should have been written
     assert (tmp_path / "modules.lua").exists()
+
+
+# ---------------------------------------------------------------------------
+# Per-request capture vars (txn.ja4 / txn.geo_*)
+# ---------------------------------------------------------------------------
+
+
+def test_ja4_set_var_emitted_once_on_ssl_frontend(db):
+    """The JA4 fingerprint is computed once per request into txn.ja4.
+
+    lua.ja4_fp runs in the shared (lua-load) Lua state behind a global lock,
+    so every generated consumer reads var(txn.ja4) instead — exactly one
+    lock acquisition per request.
+    """
+    backend = make_backend(db)
+    make_server(db, backend.id)
+    listener = make_listener(db, backend=backend, name="https_in", bind_port=443, ssl_enabled=True)
+
+    cfg = haproxy.generate_frontend(listener, db, ja4_enabled=True)
+
+    assert cfg.count("lua.ja4_fp") == 1
+    assert "http-request set-var(txn.ja4) lua.ja4_fp" in cfg
+    # Ordering: the var must be set before the header that consumes it.
+    assert cfg.index("set-var(txn.ja4) lua.ja4_fp") < cfg.index('set-header X-JA4-Fingerprint "%[var(txn.ja4)]"')
+
+
+def test_ja4_set_var_skipped_on_non_ssl_frontend(db):
+    """No TLS → no fingerprint: skip the shared-lock call entirely."""
+    backend = make_backend(db)
+    make_server(db, backend.id)
+    listener = make_listener(db, backend=backend, name="http_in", bind_port=80, ssl_enabled=False)
+
+    cfg = haproxy.generate_frontend(listener, db, ja4_enabled=True)
+
+    assert "lua.ja4_fp" not in cfg
+    assert "set-var(txn.ja4)" not in cfg
+    # The header is still emitted but reads the (empty) var.
+    assert 'set-header X-JA4-Fingerprint "%[var(txn.ja4)]"' in cfg
+
+
+def test_ja4_set_var_skipped_when_ja4_disabled(db):
+    backend = make_backend(db)
+    make_server(db, backend.id)
+    listener = make_listener(db, backend=backend, name="https_in", bind_port=443, ssl_enabled=True)
+
+    cfg = haproxy.generate_frontend(listener, db, ja4_enabled=False)
+
+    assert "txn.ja4" not in cfg
+    assert "lua.ja4_fp" not in cfg
+    assert "X-JA4-Fingerprint" not in cfg
+
+
+def test_geoip2_capture_action_emitted_once(db, tmp_path, monkeypatch):
+    """One City + one ASN MMDB walk per request fills all txn.geo_* vars."""
+    _patch_geoip_lua(monkeypatch, True)
+    _create_mmdb_files(tmp_path, monkeypatch)
+    backend = make_backend(db)
+    make_server(db, backend.id)
+    listener = make_listener(db, backend=backend)
+
+    cfg = haproxy.generate_frontend(listener, db)
+
+    assert cfg.count("http-request lua.geoip2_capture") == 1
+    # The per-call converters are no longer emitted in request-phase lines.
+    assert "lua.geoip2-lookup" not in cfg
+
+
+def test_geoip2_capture_not_emitted_when_module_unavailable(db, monkeypatch):
+    monkeypatch.setattr(haproxy, "_geoip_lua_module_available", lambda: False)
+    backend = make_backend(db)
+    make_server(db, backend.id)
+    listener = make_listener(db, backend=backend)
+
+    cfg = haproxy.generate_frontend(listener, db)
+
+    assert "lua.geoip2_capture" not in cfg
+
+
+def test_geoip2_capture_before_asn_track_sc(db, tmp_path, monkeypatch):
+    """The capture action runs before track-sc* so asn rate keys see the var."""
+    _patch_geoip_lua(monkeypatch, True)
+    _create_mmdb_files(tmp_path, monkeypatch)
+    backend = make_backend(db)
+    make_server(db, backend.id)
+    listener = make_listener(db, backend=backend)
+    make_rate_limit(
+        db,
+        listener_id=listener.id,
+        name="rl_asn",
+        limit_type="basic",
+        rate_key="asn",
+        events=10,
+        window_seconds=60,
+    )
+
+    cfg = haproxy.generate_frontend(listener, db)
+
+    assert "http-request track-sc1 var(txn.geo_asn)" in cfg
+    assert cfg.index("http-request lua.geoip2_capture") < cfg.index("track-sc1 var(txn.geo_asn)")
+
+
+def test_backend_request_header_ja4_fp_rewritten_to_var(db):
+    """User-configured %[lua.ja4_fp] header values are rewritten to var(txn.ja4)."""
+    from tests.factories import make_request_header
+
+    backend = make_backend(db)
+    make_server(db, backend.id)
+    make_request_header(db, backend_id=backend.id, header="X-Ja4", value="%[lua.ja4_fp]")
+
+    cfg = haproxy.generate_backend(backend, db)
+
+    assert "lua.ja4_fp" not in cfg
+    assert "var(txn.ja4)" in cfg

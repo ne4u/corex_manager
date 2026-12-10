@@ -1,6 +1,7 @@
 use std::net::IpAddr;
 
-use haproxy_api::Core;
+use haproxy_api::{Action, Core, LogLevel, Txn};
+use maxminddb::geoip2::{Asn, City};
 use mlua::prelude::{IntoLua, Lua, LuaFunction, LuaResult, LuaTable, LuaValue};
 use mlua::{ExternalError, Variadic};
 
@@ -62,6 +63,107 @@ pub fn register(lua: &Lua, options: LuaTable) -> LuaResult<()> {
         if let Ok(asn_path) = db.get::<String>("asn") {
             asn::DB.configure(asn_path.into(), reload_interval);
             register_converter(&core, &asn::DB, "asn", asn::lookup)?;
+        }
+    }
+
+    // geoip2_capture: one City walk + one ASN walk per request fills all
+    // txn.geo_* vars; every downstream consumer (log format, rule
+    // conditions, asn rate keys) then costs zero MMDB lookups.
+    core.register_action("geoip2_capture", &[Action::HttpReq], 0, capture_action)?;
+
+    Ok(())
+}
+
+fn capture_action(lua: &Lua, txn: Txn) -> LuaResult<()> {
+    match capture(lua, &txn) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Ok(core) = Core::new(lua) {
+                let _ = core.log(
+                    LogLevel::Warning,
+                    format!("geoip2: capture failed: {}", e.to_string()),
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Fills txn.geo_* vars from the City and ASN databases for the client IP
+/// (`src` — the geoip2_capture action is emitted after the generated config's
+/// set-src restore, so it sees the real client address).
+fn capture(lua: &Lua, txn: &Txn) -> LuaResult<()> {
+    // Defaults preserve the converters' ""-on-miss semantics for log-format
+    // fields and `-f`/`found` condition checks.
+    txn.set_var("txn.geo_country", "")?;
+    txn.set_var("txn.geo_continent", "")?;
+    txn.set_var("txn.geo_city", "")?;
+    txn.set_var("txn.geo_region", "")?;
+    txn.set_var("txn.geo_postal", "")?;
+    txn.set_var("txn.geoip_tz", "")?;
+    txn.set_var("txn.geo_latitude", "")?;
+    txn.set_var("txn.geo_longitude", "")?;
+    txn.set_var("txn.geo_asn", "")?;
+    txn.set_var("txn.geo_asn_org", "")?;
+    txn.set_var("txn.geo_asn_network", "")?;
+
+    let ip_str = txn.f.get_str("src", ())?;
+    let Ok(ip) = ip_str.trim().parse::<IpAddr>() else {
+        return Ok(());
+    };
+
+    if city::DB.is_configured() {
+        city::DB.check_status(lua);
+        let db = city::DB.load();
+        if let Some(reader) = db.as_ref() {
+            if let Ok(result) = reader.lookup(ip) {
+                if let Ok(Some(c)) = result.decode::<City>() {
+                    if let Some(v) = c.country.iso_code {
+                        txn.set_var("txn.geo_country", v)?;
+                    }
+                    if let Some(v) = c.continent.code {
+                        txn.set_var("txn.geo_continent", v)?;
+                    }
+                    if let Some(v) = c.city.names.english {
+                        txn.set_var("txn.geo_city", v)?;
+                    }
+                    if let Some(v) = c.subdivisions.first().and_then(|s| s.iso_code) {
+                        txn.set_var("txn.geo_region", v)?;
+                    }
+                    if let Some(v) = c.postal.code {
+                        txn.set_var("txn.geo_postal", v)?;
+                    }
+                    if let Some(v) = c.location.time_zone {
+                        txn.set_var("txn.geoip_tz", v)?;
+                    }
+                    if let Some(v) = c.location.latitude {
+                        txn.set_var("txn.geo_latitude", v)?;
+                    }
+                    if let Some(v) = c.location.longitude {
+                        txn.set_var("txn.geo_longitude", v)?;
+                    }
+                }
+            }
+        }
+    }
+
+    if asn::DB.is_configured() {
+        asn::DB.check_status(lua);
+        let db = asn::DB.load();
+        if let Some(reader) = db.as_ref() {
+            if let Ok(result) = reader.lookup(ip) {
+                if let Ok(net) = result.network() {
+                    txn.set_var("txn.geo_asn_network", net.to_string())?;
+                }
+                if let Ok(Some(a)) = result.decode::<Asn>() {
+                    if let Some(n) = a.autonomous_system_number {
+                        txn.set_var("txn.geo_asn", format!("AS{n}"))?;
+                    }
+                    if let Some(org) = a.autonomous_system_organization {
+                        txn.set_var("txn.geo_asn_org", org)?;
+                    }
+                }
+            }
         }
     }
 

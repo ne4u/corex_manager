@@ -8,7 +8,7 @@ listener) or insecure (would serve captcha over plaintext HTTP) are skipped:
   - Cap CAPTCHA proxy (is_cap_proxy ACL, _cv cookie validation, cap backends)
   - Page Protect CSP report capture
   - Page Protect beacon JS serving + beacon trust tracking
-  - JA4 fingerprint header (lua.ja4_fp returns empty on non-TLS)
+  - JA4 fingerprint var + header (no TLS ClientHello to fingerprint)
 
 These features fire on the HTTPS listener after the redirect.
 """
@@ -304,21 +304,20 @@ def test_req_fp_body_buffering_skipped_on_force_https(db):
     assert "is_req_fp_body" not in cfg, "req_fp body buffering emitted on force_https listener"
 
 
-def test_geoip_set_vars_still_emitted_on_force_https(db, monkeypatch):
-    """GeoIP set-vars ARE emitted on a force_https listener — security rules may reference geoip fields."""
+def test_geoip_capture_still_emitted_on_force_https(db, monkeypatch):
+    """The geoip2_capture action IS emitted on a force_https listener — security rules may reference geoip fields."""
     backend = make_backend(db, name="web")
     make_server(db, backend.id)
     listener = _make_force_https_listener(db)
 
-    # Patch GeoIP to be available so the set-vars are emitted
+    # Patch GeoIP to be available so the capture action is emitted
     monkeypatch.setattr(haproxy, "_geoip_lua_module_available", lambda: True)
 
     cfg = generate_frontend(listener, db, req_fp_enabled=True)
 
-    # GeoIP set-vars must be present so geoip-based security rules work
-    # before the redirect. The set-vars don't depend on req_fp.
-    assert "txn.geo_country" in cfg, "GeoIP country set-var NOT emitted on force_https listener"
-    assert "txn.geoip_tz" in cfg, "GeoIP timezone set-var NOT emitted on force_https listener"
+    # The capture action fills all txn.geo_* vars so geoip-based security
+    # rules work before the redirect. It doesn't depend on req_fp.
+    assert "http-request lua.geoip2_capture" in cfg, "GeoIP capture action NOT emitted on force_https listener"
 
 
 # ---------------------------------------------------------------------------

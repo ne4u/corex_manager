@@ -171,7 +171,7 @@ def test_generate_config_waf_action_challenge(db):
     # validation action, so the action can recompute and compare the hash.
     assert "set-var(txn.cap_cv_ip) src" in cfg
     assert "set-var(txn.cap_cv_ua) req.fhdr(user-agent)" in cfg
-    assert "set-var(txn.cap_cv_ja4) lua.ja4_fp" in cfg
+    assert "set-var(txn.cap_cv_ja4) var(txn.ja4)" in cfg
     # The JA4 fingerprint is forwarded to backends so the captcha verify
     # endpoint can compute the same binding hash.
     assert "set-header X-JA4-Fingerprint" in cfg
@@ -188,7 +188,7 @@ def test_generate_config_waf_action_challenge(db):
 
 def test_generate_config_waf_action_challenge_ja4_disabled(db):
     """When JA4 is disabled, the JA4 txn var and X-JA4-Fingerprint header
-    must not be emitted (lua.ja4_fp fetch would be unknown). The IP and UA
+    must not be emitted (txn.ja4 is never populated). The IP and UA
     binding vars are still emitted."""
     backend = make_backend(db)
     listener = make_listener(db, backend=backend)

@@ -327,7 +327,7 @@ class TestTranslator:
     def test_ja4_field(self):
         ast = parse_expression('http.request.ja4 = "t13d1516h2_8daaf6152771_b186095e22b6"')
         cond, phase = translate(ast, self.db)
-        assert "lua.ja4_fp" in cond
+        assert "var(txn.ja4)" in cond
         assert phase == "request"
 
     def test_ip_src(self):

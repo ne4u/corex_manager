@@ -56,6 +56,13 @@ impl Database {
         self.reload_interval.store(reload_interval, Relaxed);
     }
 
+    /// Returns true once `configure` has supplied a database path. Used by the
+    /// geoip2_capture action to skip unconfigured databases — `path()` panics
+    /// when unset.
+    pub(crate) fn is_configured(&self) -> bool {
+        self.path.load().is_some()
+    }
+
     /// Checks database status, loads it if needed
     pub(crate) fn check_status(&'static self, lua: &Lua) {
         match (self.status).compare_exchange(DB_NEW, DB_LOADING, Acquire, Relaxed) {
