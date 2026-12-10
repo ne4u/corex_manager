@@ -79,9 +79,10 @@ _FIELD_MAP: dict[str, tuple[str, str, str]] = {
     "ip.geoip.longitude": ("src,geoip2({geo_db},location.longitude)", "request", "int"),
     # Beacon Trust (Page Protect beacon — IP trusted via stick table lookup)
     "ip.beacon_trusted": ("src,table_http_req_cnt(beacon_trust_table)", "request", "int"),
-    # JA4 — reads txn.ja4, computed once per request by the frontend's
-    # set-var(txn.ja4) line (see generate_frontend). Reading the var keeps
-    # rule conditions out of the shared-state Lua lock.
+    # JA4 — reads txn.ja4, copied per request from sess.ja4 (computed once
+    # per connection by the frontend's set-var lines; see
+    # generate_frontend). Reading the var keeps rule conditions out of the
+    # shared-state Lua lock.
     "http.request.ja4": ("var(txn.ja4)", "request", "ja4"),
     # Response fields
     "http.response.status_code": ("status", "response", "int"),
@@ -158,7 +159,8 @@ _BOOL_FIELDS: dict[str, str] = {
     "http.request.geoip.timezone_mismatch": "var(txn.risk_fp.tz_mismatch)",
 }
 
-# JA4 fetch — the txn.ja4 var computed once per request (see comment above).
+# JA4 fetch — the txn.ja4 var copied per request from the per-connection
+# sess.ja4 cache (see comment above).
 _JA4_FETCH = "var(txn.ja4)"
 
 # GeoIP field → txn var mapping for the haproxy-geoip2 Rust Lua module tier.

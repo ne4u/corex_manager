@@ -737,9 +737,9 @@ def _default_json_log_fields(ja4_enabled: bool, page_protect_enabled: bool = Fal
             fields["asn"] = f"%[src,map_ip({asn_map}),json]"
 
     # JA4 — only if the JA4 Lua script is loaded (ja4_enabled). Reads the
-    # txn.ja4 var computed once per request by the frontend's
-    # set-var(txn.ja4) line — avoids re-entering the shared-state Lua lock
-    # (and re-parsing the ClientHello) at log time.
+    # txn.ja4 var copied per request from sess.ja4 (computed once per
+    # connection by the frontend's set-var lines) — avoids re-entering the
+    # shared-state Lua lock (and re-parsing the ClientHello) at log time.
     if ja4_enabled:
         fields["ja4"] = "%[var(txn.ja4),json]"
 
@@ -1255,10 +1255,11 @@ def generate_global_section(
     # validated fine in a one-shot container. The shared state imposes a
     # global Lua lock per fetch/action call, which is the acceptable price
     # for correctness here. To keep the lock acquisitions minimal, every
-    # generated JA4 consumer reads txn.ja4 (populated once per request via a
-    # single set-var line) instead of calling lua.ja4_fp directly — see
-    # generate_frontend. The Rust cdylib modules still require
-    # lua-load-per-thread via the combined modules.lua loader above.
+    # generated JA4 consumer reads txn.ja4 (copied per request from
+    # sess.ja4, which is populated once per connection) instead of calling
+    # lua.ja4_fp directly — see generate_frontend. The Rust cdylib modules
+    # still require lua-load-per-thread via the combined modules.lua
+    # loader above.
     if ja4_enabled:
         lines.append("    tune.ssl.capture-buffer-size 336")
         lines.append("    lua-load /etc/haproxy/ja4.lua")
@@ -2503,11 +2504,17 @@ def generate_frontend(
         # tracking, log-format fields) read cached txn vars instead of
         # re-running the same expensive fetch per reference.
         # JA4 fingerprint — lua.ja4_fp runs in the shared (lua-load) Lua
-        # state behind a global lock; computing it once into txn.ja4 cuts
-        # ~8 lock acquisitions per request to 1. Skipped on non-TLS
+        # state behind a global lock. The fingerprint is a property of the
+        # TLS handshake, so it is identical for every request on a
+        # connection: compute it once into sess.ja4 (the !-found guard
+        # makes later requests skip the fetch entirely) and copy it into
+        # txn.ja4 per request — a native var copy with no lock. This cuts
+        # shared-state lock acquisitions from 1/request to 1/connection,
+        # a large win on keep-alive and HTTP/2 traffic. Skipped on non-TLS
         # listeners — JA4 is empty there anyway (unset var reads as "").
         if ja4_enabled and listener.ssl_enabled:
-            lines.append("    http-request set-var(txn.ja4) lua.ja4_fp")
+            lines.append("    http-request set-var(sess.ja4) lua.ja4_fp if !{ var(sess.ja4) -m found }")
+            lines.append("    http-request set-var(txn.ja4) var(sess.ja4)")
         # GeoIP — one City + one ASN MMDB walk (via the Rust
         # lua.geoip2_capture action) fills every txn.geo_* var. Emitted
         # AFTER the set-src client-IP restore above so lookups see the real
@@ -3725,9 +3732,9 @@ def generate_backend(
                 continue
             header_name = _safe_token(h.header)
             # lua.ja4_fp → var(txn.ja4): the fingerprint is computed once per
-            # request by the frontend's set-var(txn.ja4) line, so user header
-            # values like %[lua.ja4_fp] read the cached var instead of
-            # re-entering the shared-state Lua lock per backend header.
+            # connection by the frontend's sess.ja4 line and copied into
+            # txn.ja4, so user header values like %[lua.ja4_fp] read the
+            # cached var instead of re-entering the shared-state Lua lock.
             header_value = _safe_header_value(h.value.replace("lua.ja4_fp", "var(txn.ja4)"))
             condition = _format_condition(h.condition)
             if h.action in ("set", "override"):

@@ -259,11 +259,16 @@ end
 -- Register the sample-fetch function "ja4_fp".
 -- Used in HAProxy config as: lua.ja4_fp  (e.g. { lua.ja4_fp -f ja4.lst })
 core.register_fetches("ja4_fp", function(txn)
-    -- Read-through cache: generate_frontend emits set-var(txn.ja4) once per
+    -- Read-through cache: generate_frontend caches the fingerprint in
+    -- sess.ja4 (once per connection) and copies it into txn.ja4 per
     -- request, so repeated lua.ja4_fp references (user haproxy_options,
     -- custom headers) become a cheap var-read instead of a ClientHello
     -- re-parse plus two SHA256s.
     local cached = txn:get_var('txn.ja4')
+    if cached and cached ~= '' then
+        return cached
+    end
+    cached = txn:get_var('sess.ja4')
     if cached and cached ~= '' then
         return cached
     end

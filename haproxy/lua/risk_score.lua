@@ -120,9 +120,9 @@ local function risk_capture(txn)
     -- JA4 format: {proto}{version}{sni}{cipher_count}{ext_count}{alpn}_{hash}_{hash}
     -- e.g. t13d1516h2 → cipher_count=15, ext_count=16
     -- Positions 5-6 and 7-8 of the first segment (1-indexed: chars 5-6 and 7-8)
-    -- Read txn.ja4 (populated once per request by the frontend's
-    -- set-var(txn.ja4) line) instead of calling lua.ja4_fp again — keeps
-    -- this action's shared-state lock hold short.
+    -- Read txn.ja4 (copied per request from sess.ja4, which the frontend's
+    -- set-var lines populate once per connection) instead of calling
+    -- lua.ja4_fp again — keeps this action's shared-state lock hold short.
     local ja4 = txn:get_var('txn.ja4') or ''
     if ja4 == '' then
         local ok, fp = pcall(function() return txn.sf:ja4_fp() end)

@@ -1432,11 +1432,13 @@ def test_generate_global_section_lua_module(tmp_path, monkeypatch):
 
 
 def test_ja4_set_var_emitted_once_on_ssl_frontend(db):
-    """The JA4 fingerprint is computed once per request into txn.ja4.
+    """The JA4 fingerprint is computed once per connection into sess.ja4.
 
-    lua.ja4_fp runs in the shared (lua-load) Lua state behind a global lock,
-    so every generated consumer reads var(txn.ja4) instead — exactly one
-    lock acquisition per request.
+    JA4 is a property of the TLS handshake — identical for every request on
+    a connection. lua.ja4_fp runs in the shared (lua-load) Lua state behind
+    a global lock, so it is cached in sess.ja4 behind a !-found guard and
+    copied into txn.ja4 per request — one lock acquisition per connection,
+    not per request.
     """
     backend = make_backend(db)
     make_server(db, backend.id)
@@ -1445,9 +1447,14 @@ def test_ja4_set_var_emitted_once_on_ssl_frontend(db):
     cfg = haproxy.generate_frontend(listener, db, ja4_enabled=True)
 
     assert cfg.count("lua.ja4_fp") == 1
-    assert "http-request set-var(txn.ja4) lua.ja4_fp" in cfg
-    # Ordering: the var must be set before the header that consumes it.
-    assert cfg.index("set-var(txn.ja4) lua.ja4_fp") < cfg.index('set-header X-JA4-Fingerprint "%[var(txn.ja4)]"')
+    assert "http-request set-var(sess.ja4) lua.ja4_fp if !{ var(sess.ja4) -m found }" in cfg
+    assert "http-request set-var(txn.ja4) var(sess.ja4)" in cfg
+    # Ordering: sess.ja4 is populated first, then copied to txn.ja4, and
+    # both run before the header that consumes txn.ja4.
+    assert cfg.index("set-var(sess.ja4) lua.ja4_fp") < cfg.index("set-var(txn.ja4) var(sess.ja4)")
+    assert cfg.index("set-var(txn.ja4) var(sess.ja4)") < cfg.index(
+        'set-header X-JA4-Fingerprint "%[var(txn.ja4)]"'
+    )
 
 
 def test_ja4_set_var_skipped_on_non_ssl_frontend(db):
@@ -1460,6 +1467,7 @@ def test_ja4_set_var_skipped_on_non_ssl_frontend(db):
 
     assert "lua.ja4_fp" not in cfg
     assert "set-var(txn.ja4)" not in cfg
+    assert "sess.ja4" not in cfg
     # The header is still emitted but reads the (empty) var.
     assert 'set-header X-JA4-Fingerprint "%[var(txn.ja4)]"' in cfg
 
@@ -1472,6 +1480,7 @@ def test_ja4_set_var_skipped_when_ja4_disabled(db):
     cfg = haproxy.generate_frontend(listener, db, ja4_enabled=False)
 
     assert "txn.ja4" not in cfg
+    assert "sess.ja4" not in cfg
     assert "lua.ja4_fp" not in cfg
     assert "X-JA4-Fingerprint" not in cfg
 
