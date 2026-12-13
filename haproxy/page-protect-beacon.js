@@ -7,7 +7,7 @@
  * endpoint so the backend can build a complete asset inventory regardless
  * of CSP mode (enforce or monitor).
  *
- * Self-contained, no dependencies. ~1KB minified.
+ * Self-contained, no dependencies.
  */
 (function () {
   'use strict';
@@ -31,6 +31,11 @@
   } catch (_) {}
   var collected = {};
   var sent = false;
+  // HAProxy's req.body fetch is limited to a single buffer (nominally 16KB,
+  // minus request headers), even though browsers allow much larger beacon
+  // bodies. Keep each POST comfortably below that limit; request cookies can
+  // consume several KB of the same buffer on real sites.
+  var MAX_PAYLOAD_BYTES = 8192;
 
   // Map PerformanceResourceTiming.initiatorType to Page Protect resource_type
   function mapType(initiatorType) {
@@ -40,7 +45,6 @@
     if (t === 'link' || t === 'css') return 'style';
     if (t === 'img' || t === 'image') return 'img';
     if (t === 'fetch' || t === 'xmlhttprequest') return 'connect';
-    if (t === 'xmlhttprequest') return 'connect';
     if (t === 'font') return 'font';
     if (t === 'iframe' || t === 'frame') return 'frame';
     if (t === 'object' || t === 'embed') return 'object';
@@ -96,6 +100,47 @@
     return null;
   }
 
+  function byteLength(value) {
+    try {
+      if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(value).length;
+      return unescape(encodeURIComponent(value)).length;
+    } catch (_) {
+      return value.length;
+    }
+  }
+
+  function makePayload(resources, cxid) {
+    return JSON.stringify({
+      page: location.href,
+      resources: resources,
+      ts: Date.now(),
+      cxid: cxid,
+    });
+  }
+
+  function postPayload(payload) {
+    var body = payload;
+    try {
+      body = new Blob([payload], { type: 'application/json' });
+    } catch (_) {}
+    // Use sendBeacon for reliability (survives page unload). Batches are
+    // deliberately small enough that both the browser beacon/fetch-keepalive
+    // limits and HAProxy's single-buffer req.body capture can accept them.
+    if (navigator.sendBeacon) {
+      try {
+        if (navigator.sendBeacon(BEACON_URL, body)) return;
+      } catch (_) {}
+    }
+    try {
+      fetch(BEACON_URL, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: payload,
+        keepalive: true,
+      }).catch(function () {});
+    } catch (_) {}
+  }
+
   function sendBeacon() {
     if (sent) return;
     sent = true;
@@ -108,29 +153,39 @@
     // The cxid must be submitted even when the resource list is empty so the
     // IP can be beacon-trusted regardless of whether the page loaded assets.
     if (resources.length === 0 && !cxid) return;
-    var payload = JSON.stringify({
-      page: location.href,
-      resources: resources,
-      ts: Date.now(),
-      cxid: cxid,
-    });
-    // Use sendBeacon for reliability (survives page unload).
-    // Check the return value — sendBeacon returns false when the payload
-    // exceeds the browser's ~64KB limit, in which case fall back to fetch.
-    if (navigator.sendBeacon) {
-      try {
-        if (navigator.sendBeacon(BEACON_URL, payload)) return;
-      } catch (_) {}
+
+    // Split large inventories into multiple POSTs. A single monolithic POST
+    // silently disappears once it outgrows HAProxy's request buffer (or is
+    // truncated before the JSON parser sees it), which is why busy pages
+    // otherwise produce no beacon inventory at all.
+    var batches = [];
+    var batch = [];
+    var baseBytes = byteLength(makePayload([], cxid));
+    var batchBytes = baseBytes;
+    for (var i = 0; i < resources.length; i++) {
+      var encoded = JSON.stringify(resources[i]);
+      var encodedBytes = byteLength(encoded);
+      // A single enormous URL (often a long tracking query string) can exceed
+      // the capture budget by itself. Drop that entry rather than letting it
+      // poison the whole inventory report.
+      if (baseBytes + encodedBytes > MAX_PAYLOAD_BYTES) continue;
+      var itemBytes = encodedBytes + (batch.length ? 1 : 0);
+      if (batch.length && batchBytes + itemBytes > MAX_PAYLOAD_BYTES) {
+        batches.push(batch);
+        batch = [];
+        batchBytes = baseBytes;
+        itemBytes = byteLength(encoded);
+      }
+      batch.push(resources[i]);
+      batchBytes += itemBytes;
     }
-    // Fallback to fetch with keepalive (also used when sendBeacon returns false)
-    try {
-      fetch(BEACON_URL, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: payload,
-        keepalive: true,
-      }).catch(function () {});
-    } catch (_) {}
+    if (batch.length) batches.push(batch);
+    else if (!batches.length && cxid) batches.push(batch);
+    if (!batches.length) return;
+
+    for (var j = 0; j < batches.length; j++) {
+      postPayload(makePayload(batches[j], cxid));
+    }
   }
 
   // Collect existing resource entries

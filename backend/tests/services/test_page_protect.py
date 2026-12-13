@@ -310,7 +310,7 @@ def test_build_beacon_rule(db):
     assert rule["path_patterns"] == ["/app", "/dashboard"]
     assert '<script src="/_cx-assets.js?v=' in rule["inject_string"]
     assert rule["inject_string"].endswith('"></script>')
-    assert rule["find_regex"] == "</head>|</body>"
+    assert rule["find_regex"] == "(?i)</head>|</body>"
 
 
 def test_prune_stale_scripts_deletes_old_unseen(db):

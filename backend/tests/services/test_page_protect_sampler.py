@@ -178,3 +178,18 @@ def test_sample_csp_reports_no_docker_sdk(db, monkeypatch):
 
     result = sample_csp_reports()
     assert result == 0
+
+
+def test_monitoring_enabled_now_follows_runtime_toggle(db, monkeypatch):
+    """The sampler gates each cycle on the live DB setting so enabling or
+    disabling Page Protect never requires an API restart."""
+    from app.services.page_protect_sampler import _monitoring_enabled_now
+    from app.services.settings import set_setting
+
+    monkeypatch.setattr("app.services.page_protect_sampler.SessionLocal", lambda: db)
+
+    set_setting(db, "page_protect_monitoring_enabled", "false")
+    assert _monitoring_enabled_now() is False
+
+    set_setting(db, "page_protect_monitoring_enabled", "true")
+    assert _monitoring_enabled_now() is True

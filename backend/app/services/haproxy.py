@@ -2649,6 +2649,13 @@ def generate_frontend(
         lines.append("    http-request capture req.fhdr(user-agent) len 512")
         lines.append("    http-request capture req.fhdr(referer) len 512")
 
+        # NOTE: every `http-request return`/`deny` emitted in this section
+        # runs BEFORE `send-spoe-group coraza` — it is a pre-WAF fast path
+        # that skips the WAF verdict, security rules, and rate limiting
+        # entirely. Adding an early return for a new feature must be a
+        # deliberate choice to skip those controls (see the ACME bypass
+        # incident noted below), not a side effect of ordering.
+        #
         # ACME HTTP-01 challenge — serve challenge files from the shared
         # webroot volume via Lua (reads at request time, no reload needed).
         # Runs BEFORE security rules, rate limiting, WAF, and the force-https

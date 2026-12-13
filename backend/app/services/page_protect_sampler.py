@@ -19,6 +19,7 @@ from ..core.config import get_settings
 from ..core.database import SessionLocal
 from .page_protect import (
     get_page_protect_settings,
+    is_page_protect_enabled,
     parse_beacon_data,
     parse_csp_report,
     prune_csp_reports,
@@ -242,6 +243,28 @@ def sample_csp_reports(force_recent: bool = False) -> int:
                 pass
 
 
+def _monitoring_enabled_now() -> bool:
+    """Read the runtime toggle fresh from the database.
+
+    Page Protect is configured at runtime and operators reasonably expect the
+    sampler to follow the setting after they save it (and apply the generated
+    HAProxy config) without restarting the API container. The sampler thread
+    therefore runs unconditionally and gates each cycle on this lookup.
+    """
+    db: Session | None = None
+    try:
+        db = SessionLocal()
+        return is_page_protect_enabled(db)
+    except Exception:
+        return False
+    finally:
+        if db:
+            try:
+                db.close()
+            except Exception:
+                pass
+
+
 def _sampler_loop() -> None:
     # Stagger: offset 3s within the 10s window so this doesn't fire
     # simultaneously with the WAF metrics sampler or MCP catalog sync.
@@ -249,7 +272,8 @@ def _sampler_loop() -> None:
     while True:
         try:
             time.sleep(settings.PAGE_PROTECT_SAMPLER_INTERVAL_SECONDS)
-            sample_csp_reports()
+            if _monitoring_enabled_now():
+                sample_csp_reports()
         except Exception as exc:
             logger.exception("Page Protect sampler loop error: %s", exc)
 

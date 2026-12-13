@@ -201,17 +201,11 @@ async def lifespan(app: FastAPI):
         _security_list_feed_updater.start()
         if _settings.CORAZA_SPOA_ENABLED:
             _rule_set_updater.start()
-        # Page Protect — start sampler + hasher if enabled in settings
-        from .services.page_protect import is_page_protect_enabled, is_page_protect_hashing_enabled
-
-        pp_db = SessionLocal()
-        try:
-            if is_page_protect_enabled(pp_db):
-                start_page_protect_sampler()
-            if is_page_protect_hashing_enabled(pp_db):
-                start_page_protect_hasher()
-        finally:
-            pp_db.close()
+        # Page Protect — both workers run unconditionally and check their
+        # runtime toggles on every cycle so setting changes do not require an
+        # API restart.
+        start_page_protect_sampler()
+        start_page_protect_hasher()
         # Beacon Trust — re-seed stick table from Valkey (survives HAProxy reload)
         # and start the periodic export thread.
         try:

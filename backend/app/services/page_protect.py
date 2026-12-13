@@ -525,10 +525,13 @@ def build_beacon_rule(pp_settings: dict[str, Any], beacon_script_url: str) -> di
     version = hashlib.sha256(BEACON_JS.encode()).hexdigest()[:8]
     separator = "&" if "?" in beacon_script_url else "?"
     versioned_url = f"{beacon_script_url}{separator}v={version}"
-    content_types = [
-        c.strip() for c in (pp_settings.get("beacon_content_types") or "text/html").split(",") if c.strip()
-    ]
-    path_patterns = [p.strip() for p in (pp_settings.get("beacon_path_patterns") or "").split(",") if p.strip()]
+    # Accept both the get_beacon_settings() key style ("content_types") and
+    # the raw page_protect setting style ("beacon_content_types") — callers
+    # have passed both, and the mismatch silently dropped custom values.
+    raw_types = pp_settings.get("content_types") or pp_settings.get("beacon_content_types") or "text/html"
+    content_types = [c.strip() for c in raw_types.split(",") if c.strip()]
+    raw_patterns = pp_settings.get("path_patterns") or pp_settings.get("beacon_path_patterns") or ""
+    path_patterns = [p.strip() for p in raw_patterns.split(",") if p.strip()]
     return {
         "id": 999999,  # sentinel ID to distinguish beacon rules from user rules
         "enabled": True,
@@ -536,7 +539,8 @@ def build_beacon_rule(pp_settings: dict[str, Any], beacon_script_url: str) -> di
         "transform_type": "inject",
         "content_types": content_types,
         "max_body_size": 1048576,
-        "find_regex": "</head>|</body>",
+        # Case-insensitive: real-world HTML uses <HEAD>/<BODY> variants.
+        "find_regex": "(?i)</head>|</body>",
         "inject_string": f'<script src="{versioned_url}"></script>',
         "inject_position": "before",
         "path_patterns": path_patterns,
