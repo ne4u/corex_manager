@@ -51,6 +51,7 @@ def test_rate_limit_with_path_scoping(db):
     db.commit()
     cfg = haproxy.generate_config(db)
     assert "path_beg /api/v1/" in cfg
+    assert "default-errorfiles no-warn if" in cfg
 
 
 def test_rate_limit_with_method_scoping(db):

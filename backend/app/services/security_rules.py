@@ -746,6 +746,15 @@ _LOG_VALUE_RE = re.compile(r"[\r\n;\\\"']")
 # ACL so they don't fire on non-API-Armor traffic where those vars are unset.
 _API_ARMOR_VAR_RE = re.compile(r"var\(txn\.(?:gql_|api_|auth_|api\.profile_anomaly)")
 
+_ALIASABLE_SAMPLE_RE = re.compile(
+    r"(?<![\w.])(?:base(?:32(?:\+src)?|q)?|capture\.req\.uri|pathq?(?:_[A-Za-z0-9]+)?|query|"
+    r"req\.body_param|url(?:32(?:\+src)?|p(?:_val)?|_param)?(?:_[A-Za-z0-9]+)?)\b"
+)
+
+
+def _access_control_no_warn(condition: str) -> str:
+    return " no-warn" if _ALIASABLE_SAMPLE_RE.search(condition) else ""
+
 
 def _split_or_groups(condition: str) -> list[str]:
     """Split a translated condition on top-level `` or `` separators.
@@ -891,7 +900,8 @@ def _emit_request_rule(
 
     if rule.action == "block":
         status = rule.status_code or block_status
-        lines.append(f"    http-request deny deny_status {status} default-errorfiles if {guarded_cond}")
+        no_warn = _access_control_no_warn(guarded_cond)
+        lines.append(f"    http-request deny deny_status {status} default-errorfiles{no_warn} if {guarded_cond}")
         return
 
     if rule.action == "allow":
@@ -924,7 +934,8 @@ def _emit_request_rule(
                 )
                 return
         # Fallback: plain deny with status code
-        lines.append(f"    http-request deny deny_status {status} default-errorfiles if {guarded_cond}")
+        no_warn = _access_control_no_warn(guarded_cond)
+        lines.append(f"    http-request deny deny_status {status} default-errorfiles{no_warn} if {guarded_cond}")
         return
 
     # Skip actions

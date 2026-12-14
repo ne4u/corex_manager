@@ -18,9 +18,18 @@ def test_emit_security_rules_block(db):
     lines: list = []
     emit_security_rules(listener, db, lines)
     joined = "\n".join(lines)
-    assert "http-request deny" in joined
-    assert "deny_status 403" in joined
+    assert "http-request deny deny_status 403 default-errorfiles no-warn if" in joined
     assert "txn.sec.done" in joined
+
+
+def test_emit_security_rules_block_without_aliasable_match_omits_no_warn_marker(db):
+    listener = make_listener(db)
+    make_security_rule(db, name="block-host", expression='http.host = "bad.example"', action="block")
+    lines: list = []
+    emit_security_rules(listener, db, lines)
+    joined = "\n".join(lines)
+    assert "http-request deny deny_status 403 default-errorfiles if" in joined
+    assert "default-errorfiles no-warn if" not in joined
 
 
 def test_emit_security_rules_allow(db):

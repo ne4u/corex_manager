@@ -2892,12 +2892,14 @@ def generate_frontend(
                 "    acl is_api_armor req.hdr(content-type) -m beg application/json application/graphql application/x-www-form-urlencoded"
             )
             api_armor_condition = "is_api_armor"
+            api_armor_no_warn = ""
             if api_armor_path_patterns:
                 for pattern in api_armor_path_patterns:
                     lines.append(f"    acl is_api_armor_path path_reg -i {_safe_regex(pattern)}")
                 api_armor_condition = "is_api_armor is_api_armor_path"
+                api_armor_no_warn = " no-warn"
             lines.append(
-                f"    http-request deny deny_status 413 if {api_armor_condition} {{ req.body_len gt {api_armor_max_body_bytes} }}"
+                f"    http-request deny deny_status 413{api_armor_no_warn} if {api_armor_condition} {{ req.body_len gt {api_armor_max_body_bytes} }}"
             )
             lines.append(f"    http-request wait-for-body time 10s if {api_armor_condition}")
             lines.append(f"    http-request set-var(txn.api_body) req.body if {api_armor_condition}")
@@ -2983,12 +2985,12 @@ def generate_frontend(
             # Enforce API Armor schema validation and auth policy results.
             # Schema failure blocks with 400; auth failure blocks with 401.
             lines.append(
-                f"    http-request deny deny_status 400 if {api_armor_condition} !{{ var(txn.api_schema_valid) -m bool }}"
+                f"    http-request deny deny_status 400{api_armor_no_warn} if {api_armor_condition} !{{ var(txn.api_schema_valid) -m bool }}"
             )
             if matched_id > 0:
                 if matched_on_failure == "block":
                     lines.append(
-                        f"    http-request deny deny_status 401 if {api_armor_condition} !{{ var(txn.auth_valid) -m bool }}"
+                        f"    http-request deny deny_status 401{api_armor_no_warn} if {api_armor_condition} !{{ var(txn.auth_valid) -m bool }}"
                     )
                 elif matched_on_failure == "log_only":
                     # Log-only: do not block. auth_valid/auth_error are still
@@ -3009,7 +3011,7 @@ def generate_frontend(
             # Behavioral profile anomaly: deny with 403 when a learned profile is
             # violated. Use a positive ACL match (not !) so missing/false vars pass.
             lines.append(
-                f"    http-request deny deny_status 403 if {api_armor_condition} {{ var(txn.api.profile_anomaly) -m bool }}"
+                f"    http-request deny deny_status 403{api_armor_no_warn} if {api_armor_condition} {{ var(txn.api.profile_anomaly) -m bool }}"
             )
             lines.append(f"    http-request unset-var(txn.api_body) if {api_armor_condition}")
 
@@ -3206,6 +3208,7 @@ def generate_frontend(
                 rl_scope_cond += f" {{ path_beg {rl_path} }}"
             if rl_method:
                 rl_scope_cond += f" {{ method {rl_method.upper()} }}"
+            rl_no_warn = security_rules._access_control_no_warn(f"{getattr(rl, 'expression', '') or ''} {rl_scope_cond}")
             if rl.limit_type == "basic":
                 rl_cond = f"{{ sc_http_req_rate({rl_sc}) gt {rl.events} }}{rl_scope_cond}"
                 rl_action = _safe_token(getattr(rl, "action", "block") or "block")
@@ -3243,7 +3246,7 @@ def generate_frontend(
                         )
                 else:
                     lines.append(
-                        f"    http-request deny deny_status {rl_status} default-errorfiles if {rl_cond} !{{ var(txn.sec.skip_ratelimit) -m found }}"
+                        f"    http-request deny deny_status {rl_status} default-errorfiles{rl_no_warn} if {rl_cond} !{{ var(txn.sec.skip_ratelimit) -m found }}"
                     )
                 if rl_duration > 0:
                     lines.append(
@@ -3285,7 +3288,7 @@ def generate_frontend(
                         )
                 else:
                     lines.append(
-                        f"    http-request deny deny_status {rl_status} default-errorfiles if {rl_cond} !{{ var(txn.sec.skip_ratelimit) -m found }}"
+                        f"    http-request deny deny_status {rl_status} default-errorfiles{rl_no_warn} if {rl_cond} !{{ var(txn.sec.skip_ratelimit) -m found }}"
                     )
                 if rl_duration > 0:
                     lines.append(
@@ -3788,10 +3791,12 @@ def generate_backend(
         from ..models.api_armor import AuthPolicy
 
         ba_condition = "{ var(txn.api_body) -m found }"
+        ba_no_warn = ""
         if api_armor_path_patterns:
             for pattern in api_armor_path_patterns:
                 lines.append(f"    acl is_api_armor_path path_reg -i {_safe_regex(pattern)}")
             ba_condition += " is_api_armor_path"
+            ba_no_warn = " no-warn"
         # Default failure mode; listener or backend policies can override.
         lines.append(
             f"    http-request set-var(txn.api_auth_on_failure) str(block) if {ba_condition} !{{ var(txn.api_auth_on_failure) -m found }}"
@@ -3828,10 +3833,10 @@ def generate_backend(
                 break
         lines.append(f"    http-request lua.api_body_parse if {ba_condition}")
         lines.append(
-            f"    http-request deny deny_status 400 if {ba_condition} !{{ var(txn.api_schema_valid) -m bool }}"
+            f"    http-request deny deny_status 400{ba_no_warn} if {ba_condition} !{{ var(txn.api_schema_valid) -m bool }}"
         )
         lines.append(
-            f"    http-request deny deny_status 401 if {ba_condition} !{{ var(txn.auth_valid) -m bool }} {{ var(txn.api_auth_on_failure) -m str block }}"
+            f"    http-request deny deny_status 401{ba_no_warn} if {ba_condition} !{{ var(txn.auth_valid) -m bool }} {{ var(txn.api_auth_on_failure) -m str block }}"
         )
         if matched_id > 0 and matched_on_failure == "challenge":
             challenge_url = _safe_token(settings.CAPTCHA_CHALLENGE_URL)
@@ -3861,7 +3866,7 @@ def generate_backend(
                 )
         # Behavioral profile anomaly: deny with 403 when a learned profile is violated.
         lines.append(
-            f"    http-request deny deny_status 403 if {ba_condition} {{ var(txn.api.profile_anomaly) -m bool }}"
+            f"    http-request deny deny_status 403{ba_no_warn} if {ba_condition} {{ var(txn.api.profile_anomaly) -m bool }}"
         )
         lines.append(f"    http-request unset-var(txn.api_body) if {ba_condition}")
 
