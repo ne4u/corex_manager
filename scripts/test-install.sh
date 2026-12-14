@@ -112,6 +112,8 @@ test_fresh_install() {
     [ "$mode" = "600" ] || fail "expected .env mode 600, got $mode"
 
     assert_env_value DATA_DIR "$install_dir/data" "$env_file"
+    assert_env_value COREX_IMAGE_REGISTRY ghcr.io/ne4u "$env_file"
+    assert_env_value COREX_IMAGE_TAG "$TEST_SHORT_SHA" "$env_file"
     for key in \
         SECRET_KEY POSTGRES_PASSWORD VALKEY_PASSWORD DATAPLANE_API_PASSWORD \
         CAP_ADMIN_KEY MCP_SECRETS_KEY COREX_MCP_TOKEN MCP_SERVICE_TOKEN VECTOR_SECRETS_KEY ADMIN_PASSWORD
@@ -280,6 +282,20 @@ case "${1:-}" in
         printf 'no such manifest\n' >&2
         exit 1
         ;;
+    images)
+        cat "${DOCKER_SHIM_LOG}.images" 2>/dev/null || true
+        exit 0
+        ;;
+    ps)
+        cat "${DOCKER_SHIM_LOG}.ps" 2>/dev/null || true
+        exit 0
+        ;;
+    image)
+        if [ "${2:-}" = "rm" ]; then
+            printf '%s\n' "${3:-}" >>"${DOCKER_SHIM_LOG}.removed-images"
+        fi
+        exit 0
+        ;;
     volume)
         if [ "${2:-}" = "ls" ]; then
             case " $* " in
@@ -362,6 +378,8 @@ test_prebuilt_pulls_instead_of_building() {
         || fail "installer did not probe the prebuilt manifest for the commit tag"
     grep -q -E '^docker compose .* pull \[tag='"$TEST_SHORT_SHA"' registry=ghcr\.io/ne4u\]$' "$shim_log" \
         || fail "compose pull with pinned image env not found in shim log"
+    grep -q -E '^docker tag ghcr\.io/ne4u/corex-api:'"$TEST_SHORT_SHA"' ghcr\.io/ne4u/corex-api:main( |$)' "$shim_log" \
+        || fail "installer did not synchronize the local corex-api:main alias"
     if grep -q -E '^docker compose .* build' "$shim_log"; then
         fail "compose build ran even though prebuilt images were available"
     fi
@@ -499,6 +517,93 @@ test_skip_build_pins_previous_commit_tag() {
     if grep -q 'manifest inspect' "$shim_log"; then
         fail "prebuilt detection should not run with --skip-build"
     fi
+}
+
+test_prunes_superseded_corex_image_tags() {
+    local install_dir="$TMP_ROOT/install-image-prune" shim_dir="$TMP_ROOT/shim-image-prune" \
+        shim_log="$TMP_ROOT/shim-image-prune.log" run_log="$TMP_ROOT/image-prune-install.log" \
+        removed_log rc
+
+    make_docker_shim "$shim_dir"
+    mkdir -p "$install_dir/releases/20250101000000-ffffffffffff"
+    : >"$shim_log"
+    cat >"$shim_log.images" <<EOF
+ghcr.io/ne4u/corex-api|$TEST_SHORT_SHA
+ghcr.io/ne4u/corex-api|aaaaaaaaaaaa
+ghcr.io/ne4u/corex-api|bbbbbbbbbbbb
+ghcr.io/ne4u/corex-api|ffffffffffff
+ghcr.io/ne4u/corex-api|main
+ghcr.io/ne4u/corex-haproxy|cccccccccccc
+corex-mcp-server|dddddddddddd
+ghcr.io/ne4u/corex-mcp-server|eeeeeeeeeeee
+postgres|aaaaaaaaaaaa
+EOF
+    cat >"$shim_log.ps" <<EOF
+ghcr.io/ne4u/corex-api:bbbbbbbbbbbb
+EOF
+
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        install --path "$install_dir" --target compose --skip-health-check \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "image-prune install run failed"
+    fi
+
+    removed_log="$shim_log.removed-images"
+    assert_file "$removed_log"
+    grep -Fxq 'ghcr.io/ne4u/corex-api:aaaaaaaaaaaa' "$removed_log" \
+        || fail "unused superseded api image tag was not pruned"
+    grep -Fxq 'ghcr.io/ne4u/corex-haproxy:cccccccccccc' "$removed_log" \
+        || fail "unused superseded haproxy image tag was not pruned"
+    grep -Fxq 'ghcr.io/ne4u/corex-mcp-server:eeeeeeeeeeee' "$removed_log" \
+        || fail "unused superseded mcp-server image tag was not pruned"
+    if grep -Fxq 'corex-mcp-server:dddddddddddd' "$removed_log"; then
+        fail "unprefixed swarm image tag was pruned by a compose install"
+    fi
+    if grep -Fxq "ghcr.io/ne4u/corex-api:$TEST_SHORT_SHA" "$removed_log"; then
+        fail "current image tag was pruned"
+    fi
+    if grep -Fxq 'ghcr.io/ne4u/corex-api:bbbbbbbbbbbb' "$removed_log"; then
+        fail "in-use image tag was pruned"
+    fi
+    if grep -Fxq 'ghcr.io/ne4u/corex-api:ffffffffffff' "$removed_log"; then
+        fail "retained-release image tag was pruned"
+    fi
+    if grep -q 'postgres' "$removed_log"; then
+        fail "non-coreX image was pruned"
+    fi
+    if grep -q ':main' "$removed_log"; then
+        fail "moving main tag was pruned"
+    fi
+    grep -q 'Pruned 3 superseded coreX image reference' "$run_log" \
+        || fail "image prune summary missing"
+    grep -q 'Left 1 superseded coreX image reference' "$run_log" \
+        || fail "in-use image prune summary missing"
+}
+
+test_skip_image_prune_option() {
+    local install_dir="$TMP_ROOT/install-image-prune-skip" shim_dir="$TMP_ROOT/shim-image-prune-skip" \
+        shim_log="$TMP_ROOT/shim-image-prune-skip.log" run_log="$TMP_ROOT/image-prune-skip-install.log" rc
+
+    make_docker_shim "$shim_dir"
+    : >"$shim_log"
+    cat >"$shim_log.images" <<EOF
+ghcr.io/ne4u/corex-api|aaaaaaaaaaaa
+EOF
+
+    run_installer_with_shim "$shim_dir" "$shim_log" 1 \
+        install --path "$install_dir" --target compose --skip-health-check --skip-image-prune \
+        >"$run_log" 2>&1 && rc=0 || rc=$?
+
+    if [ "$rc" -ne 0 ]; then
+        cat "$run_log" >&2
+        fail "--skip-image-prune install run failed"
+    fi
+    [ ! -e "$shim_log.removed-images" ] || fail "images were pruned despite --skip-image-prune"
+    grep -q 'Skipping coreX image cleanup because --skip-image-prune was supplied' "$run_log" \
+        || fail "--skip-image-prune message missing"
 }
 
 test_compose_uninstall_removes_installation() {
@@ -728,6 +833,8 @@ test_missing_prebuilt_falls_back_to_build
 test_build_local_forces_build
 test_swarm_prebuilt_deploys_ghcr_refs
 test_skip_build_pins_previous_commit_tag
+test_prunes_superseded_corex_image_tags
+test_skip_image_prune_option
 test_compose_uninstall_removes_installation
 test_uninstall_confirmation_prompt
 test_swarm_uninstall_removes_stack_and_volumes

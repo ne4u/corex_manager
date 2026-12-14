@@ -23,6 +23,7 @@ STACK_NAME="corex"
 STACK_NAME_SET=0
 REGISTRY=""
 IMAGE_TAG=""
+IMAGE_TAG_SET=0
 IMAGE_REGISTRY="${COREX_IMAGE_REGISTRY:-ghcr.io/ne4u}"
 # Normalize: a trailing slash would produce double slashes in image refs.
 IMAGE_REGISTRY="${IMAGE_REGISTRY%/}"
@@ -34,6 +35,7 @@ NO_CACHE=0
 SKIP_BACKUP=0
 SKIP_HEALTH_CHECK=0
 NO_DEPLOY=0
+SKIP_IMAGE_PRUNE=0
 ALLOW_LOCAL_MULTI_NODE=0
 ASSUME_YES=0
 
@@ -77,6 +79,7 @@ Options:
   --no-cache               Disable Docker build cache (slower; refreshes OS packages)
   --skip-backup            Skip pre-update configuration/database backup
   --skip-health-check      Do not wait for the API health endpoint
+  --skip-image-prune       Do not remove superseded coreX image tags after deployment
   --no-deploy              Stage files and environment only; do not run Docker commands
   --allow-local-multi-node Allow local images in a multi-node Swarm (not recommended)
   --yes                    Skip the uninstall confirmation prompt (destructive)
@@ -550,6 +553,12 @@ create_or_update_env() {
 
     normalize_data_dir
     warn_insecure_defaults
+}
+
+pin_image_env() {
+    local env_file="$INSTALL_DIR/.env"
+    set_env COREX_IMAGE_REGISTRY "$IMAGE_REGISTRY" "$env_file"
+    set_env COREX_IMAGE_TAG "$IMAGE_TAG" "$env_file"
 }
 
 resolve_data_dir_path() {
@@ -1165,6 +1174,170 @@ prune_releases() {
     done
 }
 
+sync_main_image_aliases() {
+    [ "$TARGET" = "compose" ] || return 0
+    [ "$NO_DEPLOY" -eq 0 ] || return 0
+    [ "$SKIP_BUILD" -eq 0 ] || return 0
+    [ "$IMAGE_TAG_SET" -eq 0 ] || return 0
+    [ "$REF" = "main" ] || return 0
+
+    local name source target synced=0
+    for name in "${PREBUILT_IMAGE_NAMES[@]}"; do
+        source="$IMAGE_REGISTRY/$name:$IMAGE_TAG"
+        target="$IMAGE_REGISTRY/$name:main"
+        if ! docker image inspect "$source" >/dev/null 2>&1; then
+            warn "unable to synchronize $target because $source is not present locally"
+            continue
+        fi
+        if docker tag "$source" "$target" >/dev/null; then
+            synced=1
+        else
+            warn "unable to tag $source as $target"
+        fi
+    done
+    [ "$synced" -eq 0 ] || log "Synchronized local coreX :main image aliases with the deployed commit."
+}
+
+tag_list_contains() {
+    local list="$1" wanted="$2" item
+    while IFS= read -r item; do
+        [ "$item" = "$wanted" ] && return 0
+    done <<EOF
+$list
+EOF
+    return 1
+}
+
+append_image_tag() {
+    local tag="$1"
+    if [ -z "$RETAINED_IMAGE_TAGS" ]; then
+        RETAINED_IMAGE_TAGS="$tag"
+    else
+        RETAINED_IMAGE_TAGS="$RETAINED_IMAGE_TAGS
+$tag"
+    fi
+}
+
+collect_retained_image_tags() {
+    local releases_dir="$INSTALL_DIR/releases" dir base suffix
+    RETAINED_IMAGE_TAGS=""
+
+    if [ -d "$releases_dir" ]; then
+        for dir in "$releases_dir"/*; do
+            [ -d "$dir" ] || continue
+            base=${dir##*/}
+            suffix=$(printf '%s\n' "$base" | sed -n -E 's/^[0-9]{14}-([0-9a-f]{12})(-[0-9]+)?$/\1/p')
+            [ -n "$suffix" ] || continue
+            if ! tag_list_contains "$RETAINED_IMAGE_TAGS" "$suffix"; then
+                append_image_tag "$suffix"
+            fi
+        done
+    fi
+
+    if ! tag_list_contains "$RETAINED_IMAGE_TAGS" "$IMAGE_TAG"; then
+        append_image_tag "$IMAGE_TAG"
+    fi
+}
+
+add_image_cleanup_repo() {
+    local repo="$1" existing
+    for existing in ${IMAGE_CLEANUP_REPOS[@]+"${IMAGE_CLEANUP_REPOS[@]}"}; do
+        [ "$existing" = "$repo" ] && return 0
+    done
+    IMAGE_CLEANUP_REPOS+=("$repo")
+}
+
+build_image_cleanup_repo_list() {
+    local prefix name repo
+    local prefixes=()
+    IMAGE_CLEANUP_REPOS=()
+
+    if [ "$TARGET" = "compose" ]; then
+        prefixes=("$IMAGE_REGISTRY")
+    elif [ -n "$REGISTRY" ]; then
+        prefixes=("${REGISTRY%/}")
+    elif [ "${USE_PREBUILT:-0}" -eq 1 ]; then
+        prefixes=("$IMAGE_REGISTRY")
+    else
+        prefixes=("")
+    fi
+
+    for prefix in "${prefixes[@]}"; do
+        for name in "${PREBUILT_IMAGE_NAMES[@]}"; do
+            if [ -n "$prefix" ]; then
+                repo="$prefix/$name"
+            else
+                repo="$name"
+            fi
+            add_image_cleanup_repo "$repo"
+        done
+    done
+}
+
+image_ref_in_use() {
+    local wanted="$1" image
+    while IFS= read -r image; do
+        [ "$image" = "$wanted" ] && return 0
+    done <<EOF
+$USED_IMAGE_REFS
+EOF
+    return 1
+}
+
+prune_corex_images() {
+    [ "$SKIP_IMAGE_PRUNE" -eq 0 ] || {
+        log "Skipping coreX image cleanup because --skip-image-prune was supplied."
+        return 0
+    }
+    [ "$NO_DEPLOY" -eq 0 ] || return 0
+
+    collect_retained_image_tags
+    build_image_cleanup_repo_list
+
+    local listing candidate_repo line repo tag ref pruned=0 in_use=0 failed=0 candidates=0
+    listing=$(docker images --format '{{.Repository}}|{{.Tag}}' 2>/dev/null || true)
+    USED_IMAGE_REFS=$(docker ps -a --format '{{.Image}}' 2>/dev/null || true)
+
+    for candidate_repo in "${IMAGE_CLEANUP_REPOS[@]}"; do
+        while IFS= read -r line; do
+            [ -n "$line" ] || continue
+            repo=${line%%|*}
+            tag=${line#*|}
+            [ "$repo" = "$candidate_repo" ] || continue
+            [[ "$tag" =~ ^[0-9a-f]{12}$ ]] || continue
+            if tag_list_contains "$RETAINED_IMAGE_TAGS" "$tag"; then
+                continue
+            fi
+
+            candidates=$((candidates + 1))
+            ref="$repo:$tag"
+            if image_ref_in_use "$ref"; then
+                in_use=$((in_use + 1))
+                continue
+            fi
+            if docker image rm "$ref" >/dev/null 2>&1; then
+                pruned=$((pruned + 1))
+            else
+                failed=$((failed + 1))
+                warn "unable to remove superseded image reference $ref"
+            fi
+        done <<EOF
+$listing
+EOF
+    done
+
+    [ "$candidates" -gt 0 ] || return 0
+    if [ "$pruned" -gt 0 ]; then
+        log "Pruned $pruned superseded coreX image reference(s)."
+    fi
+    if [ "$in_use" -gt 0 ]; then
+        log "Left $in_use superseded coreX image reference(s) in place because a container still uses them."
+    fi
+    if [ "$failed" -gt 0 ]; then
+        warn "$failed superseded coreX image reference(s) could not be removed"
+    fi
+}
+
 show_status() {
     local state_file="$INSTALL_DIR/$STATE_FILENAME"
     log "Install root: $INSTALL_DIR"
@@ -1244,6 +1417,7 @@ parse_args() {
             --image-tag)
                 need_arg "$@"
                 IMAGE_TAG="$2"
+                IMAGE_TAG_SET=1
                 shift
                 ;;
             --keep-releases)
@@ -1256,6 +1430,7 @@ parse_args() {
             --no-cache) NO_CACHE=1 ;;
             --skip-backup) SKIP_BACKUP=1 ;;
             --skip-health-check) SKIP_HEALTH_CHECK=1 ;;
+            --skip-image-prune) SKIP_IMAGE_PRUNE=1 ;;
             --no-deploy) NO_DEPLOY=1 ;;
             --allow-local-multi-node) ALLOW_LOCAL_MULTI_NODE=1 ;;
             --yes) ASSUME_YES=1 ;;
@@ -1400,6 +1575,7 @@ main() {
         fi
     fi
 
+    pin_image_env
     switch_current
 
     if [ "$NO_DEPLOY" -eq 0 ]; then
@@ -1411,6 +1587,7 @@ main() {
             swarm_wait_converged
         fi
         wait_for_api_health
+        sync_main_image_aliases
     else
         log "Skipping deployment because --no-deploy was supplied."
     fi
@@ -1418,6 +1595,7 @@ main() {
     copy_canonical_installer
     write_state "$INSTALL_DIR/$STATE_FILENAME"
     prune_releases
+    prune_corex_images
 
     log ""
     log "coreX Manager $COMMAND completed."

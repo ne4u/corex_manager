@@ -129,18 +129,33 @@ For `--target compose` the installer:
    or feature-branch `--ref`): falls back to pulling external images and
    building the API, HAProxy/corex, frontend, MCP gateway, and MCP server
    images locally with `--pull`,
-5. runs `docker compose up -d --remove-orphans`, and
+5. runs `docker compose up -d --remove-orphans`,
 6. waits for `https://127.0.0.1:8000/api/v1/health` and checks for unexpectedly
-   exited services.
+   exited services, and
+7. for main-branch Compose deployments, retags the local `corex-*:main` aliases
+   to the deployed commit-tagged images so those aliases cannot continue
+   pointing at older local content.
 
 Because the compose services carry both `image:` and `build:` in
 `docker-compose.yml`, locally built images are tagged with the same
 registry-style names the prebuilt path uses, so both paths deploy uniformly.
-Override `COREX_IMAGE_REGISTRY` when mirroring the prebuilt images into your
-own registry.
+The installer also writes the resolved `COREX_IMAGE_REGISTRY` and
+`COREX_IMAGE_TAG` values to the managed `.env`, so manually running Compose
+from a release directory uses the same pinned images instead of falling back
+to the moving `main` tags. Override `COREX_IMAGE_REGISTRY` when mirroring the
+prebuilt images into your own registry.
 
 When `HA_ENABLED=true` in `.env`, the installer automatically uses both
 `docker-compose.yml` and `docker-compose.ha.yml`.
+
+### Image cleanup
+
+After a successful Compose or Swarm deployment, the installer removes
+superseded commit-SHA image tags that belong neither to the active deployment
+nor to retained release trees. Cleanup is limited to the coreX service image
+repositories selected for that deployment. Tags still referenced by a container
+are left in place, and failed removals only produce warnings rather than
+failing the update. Use `--skip-image-prune` to disable this cleanup.
 
 ### Docker Swarm behavior
 
@@ -262,6 +277,7 @@ scheduled there.
 | `--no-cache` | Disable Docker build cache | disabled |
 | `--skip-backup` | Skip pre-update backup | disabled |
 | `--skip-health-check` | Do not wait for API health | disabled |
+| `--skip-image-prune` | Keep superseded commit-SHA image tags after deployment | disabled |
 | `--no-deploy` | Stage files/env only; primarily for tests | disabled |
 | `--yes` | Skip the uninstall confirmation prompt | disabled |
 
