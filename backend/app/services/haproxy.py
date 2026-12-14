@@ -904,6 +904,20 @@ def generate_global_section(
     lines.append("    user haproxy")
     lines.append("    group haproxy")
 
+    # HAProxy 3.5+ automatically applies "chroot opportunistic" when started
+    # with sufficient privileges. coreX depends on runtime filesystem access
+    # after startup: ACME challenge files, GeoIP database loads/reloads,
+    # response-transform JSON configs, API Armor data files, and hot-reloaded
+    # Lua/Rust module data all live outside the anonymous empty jail. Emit an
+    # explicit no-op chroot to preserve the pre-3.5 filesystem behavior unless
+    # the operator deliberately configures a chroot in Global Options.
+    has_user_chroot = any(
+        opt.get("enabled", True) and _safe_token(str(opt.get("directive", ""))).strip().lower() == "chroot"
+        for opt in (global_options or [])
+    )
+    if not has_user_chroot:
+        lines.append("    chroot /")
+
     # Stick counters: HAProxy defaults to 3 (sc0–sc2). Response-code rate
     # limiting uses sc3 (a dedicated stick-table backend), and beacon trust
     # uses sc4 (beacon_trust_table) + sc5 (cxid_table), so require at least

@@ -198,6 +198,34 @@ def test_generate_global_section_lua_load():
     assert "lua-load /etc/haproxy/req_fp.lua" not in cfg
 
 
+def test_generate_global_section_chroot_disabled_by_default():
+    """HAProxy 3.5 automatic empty-chroot must not hide runtime data files."""
+    cfg = haproxy.generate_global_section()
+    lines = cfg.splitlines()
+    assert "    chroot /" in lines
+    assert sum(1 for line in lines if line.strip().startswith("chroot")) == 1
+
+
+def test_generate_global_section_chroot_user_override():
+    """An explicit operator-configured chroot overrides the compatibility default."""
+    cfg = haproxy.generate_global_section(
+        global_options=[{"enabled": True, "directive": "chroot", "value": "auto"}]
+    )
+    lines = cfg.splitlines()
+    assert "    chroot auto" in lines
+    assert "    chroot /" not in lines
+    assert sum(1 for line in lines if line.strip().startswith("chroot")) == 1
+
+
+def test_generate_global_section_chroot_disabled_option_ignored():
+    """A disabled user chroot option does not suppress the compatibility default."""
+    cfg = haproxy.generate_global_section(
+        global_options=[{"enabled": False, "directive": "chroot", "value": "auto"}]
+    )
+    assert "    chroot /" in cfg.splitlines()
+    assert "    chroot auto" not in cfg.splitlines()
+
+
 def test_generate_global_section_stick_counters():
     """Global section should set tune.stick-counters 6 for sc4/sc5 (beacon trust) support."""
     cfg = haproxy.generate_global_section()

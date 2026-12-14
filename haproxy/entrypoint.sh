@@ -26,6 +26,9 @@ create_minimal_config() {
     cat > /app/data/haproxy.cfg <<EOF
 global
     pidfile /var/run/haproxy.pid
+    # Keep runtime data paths visible; HAProxy 3.5 otherwise auto-chroots
+    # into an empty anonymous jail when started as root.
+    chroot /
     stats socket /var/run/haproxy.sock mode 600 expose-fd listeners level admin
     stats timeout 30s
 
