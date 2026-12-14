@@ -225,7 +225,21 @@ class Settings(BaseSettings):
     # mode are reused from VALKEY_HOST/PORT/DB/PASSWORD and injected into
     # the generated modules.lua loader (no separate setting needed).
     RESP_TRANSFORM_ENABLED: bool = False
+    # NOTE: must resolve to an absolute path. This directory is written by the
+    # backend (cwd /app) but referenced inside haproxy.cfg, which the HAProxy
+    # container parses with cwd / — a relative value like "data/resp-transform"
+    # (the legacy .env default) makes HAProxy look in /data/... where nothing
+    # exists, so the filter silently loads zero rules. The validator below
+    # absolutizes any relative value against the backend cwd (/app), which is
+    # correct for both containers since both mount the volume at /app/data.
     RESP_TRANSFORM_DIR: str = "/app/data/resp-transform"
+
+    @field_validator("RESP_TRANSFORM_DIR")
+    @classmethod
+    def _absolutize_resp_transform_dir(cls, v: str) -> str:
+        import os
+
+        return os.path.abspath(v)
     RESP_TRANSFORM_RELOAD_INTERVAL_SECONDS: int = 30
     # Fallback AES key env var name for tokenize-mode rules when Valkey is down.
     # The Rust module reads this env var to get the AES-256 key for fail-to-encrypt.

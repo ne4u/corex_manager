@@ -630,3 +630,24 @@ def test_del_accept_encoding_guarded_when_disk_cache_enabled_but_no_rules(db):
     cfg = haproxy.generate_config(db, resp_transform_enabled_override=True)
     assert "filter lua.resp_transform" in cfg
     assert "http-request del-header Accept-Encoding if is_varnish_fetch" in cfg
+
+
+def test_resp_transform_dir_is_absolutized():
+    """RESP_TRANSFORM_DIR must always resolve to an absolute path.
+
+    The backend writes the per-backend JSON files with cwd /app, but the path
+    is also embedded verbatim in haproxy.cfg — which the HAProxy container
+    parses with cwd /. A relative value (the legacy .env default
+    "data/resp-transform") makes HAProxy look in /data/... where nothing
+    exists, so the filter silently loads zero rules and response transforms
+    (including Page Protect beacon injection) never run.
+    """
+    import os
+
+    from app.core.config import Settings
+
+    s = Settings(RESP_TRANSFORM_DIR="data/resp-transform")
+    assert os.path.isabs(s.RESP_TRANSFORM_DIR)
+
+    s2 = Settings(RESP_TRANSFORM_DIR="/app/data/resp-transform")
+    assert s2.RESP_TRANSFORM_DIR == "/app/data/resp-transform"

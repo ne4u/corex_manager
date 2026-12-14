@@ -288,6 +288,7 @@ def write_query_detokenize_config(db: Session) -> dict[str, Any]:
     path = os.path.join(out_dir, QUERY_DETOKENIZE_FILENAME)
     with open(path, "w") as f:
         json.dump(config, f, indent=2)
+    os.chmod(path, 0o644)
     return {"written": path, "rule_count": len(config["rules"])}
 
 
@@ -357,6 +358,10 @@ def write_resp_transform_files(db: Session) -> dict[str, Any]:
         try:
             with open(filepath, "w") as f:
                 json.dump(config, f, indent=2)
+            # The HAProxy container reads these files at runtime as the
+            # unprivileged haproxy user; make them world-readable regardless
+            # of the writer's umask or any pre-existing restrictive mode.
+            os.chmod(filepath, 0o644)
             written.append(filename)
             logger.info("write_resp_transform_files: wrote %s (%d rules)", filepath, len(rules))
         except OSError as e:

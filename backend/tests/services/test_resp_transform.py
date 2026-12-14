@@ -682,3 +682,37 @@ def test_generate_resp_transform_file_contents_includes_query_detokenize(db, tmp
     parsed = json.loads(generated["query_detokenize.json"])
     assert len(parsed["rules"]) == 1
     assert parsed["rules"][0]["token_prefix"] == "SSN_"
+
+
+def test_written_files_world_readable(db, tmp_path, monkeypatch):
+    """The HAProxy container reads these files at runtime as the unprivileged
+    haproxy user, so write_resp_transform_files must produce world-readable
+    files even when the process umask is restrictive or a pre-existing file
+    has a more restrictive mode (production regression: root:root 0640 files
+    silently disabled all resp_transform injection)."""
+    import os
+    import stat
+
+    from app.core.config import get_settings
+    from app.services.resp_transform import write_resp_transform_files
+
+    rt_dir = tmp_path / "resp-transform"
+    rt_dir.mkdir()
+    monkeypatch.setattr(get_settings(), "RESP_TRANSFORM_DIR", str(rt_dir))
+    monkeypatch.setattr(rt_svc.settings, "RESP_TRANSFORM_DIR", str(rt_dir))
+
+    backend = make_backend(db, name="permtest")
+    make_response_transform(db, backend_id=backend.id, find_regex="foo", replace_string="bar")
+
+    # Pre-create the file with the restrictive production mode.
+    pre = rt_dir / "permtest.json"
+    pre.write_text("{}")
+    os.chmod(pre, 0o640)
+
+    write_resp_transform_files(db)
+
+    mode = stat.S_IMODE(os.stat(pre).st_mode)
+    assert mode == 0o644, f"expected 0644, got {oct(mode)}"
+    detok = rt_dir / "query_detokenize.json"
+    assert detok.exists()
+    assert stat.S_IMODE(os.stat(detok).st_mode) == 0o644
