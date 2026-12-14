@@ -263,19 +263,20 @@ def test_mask_rule_in_config_file(db, tmp_path, monkeypatch):
 # FCGI + resp_transform interaction
 #
 # HAProxy requires an explicit `filter fcgi-app` declaration when filters other
-# than cache/native compression are used alongside use-fcgi-app. This was
-# enforced unconditionally by a buggy fcgi_flt_check() before HAProxy 3.4.8
-# (which made Lua filters impossible on FCGI backends); the fix allows them as
-# long as the fcgi-app filter is declared explicitly. On HAProxy 3.5+ even the
-# implicit declaration is accepted, but we always emit `filter fcgi-app` so
-# generated configs stay valid on every supported version.
+# than cache/native compression are used on an FCGI backend. This was enforced
+# unconditionally by a buggy fcgi_flt_check() before HAProxy 3.4.8 (which made
+# Lua filters impossible on FCGI backends); the fix allows them as long as the
+# fcgi-app filter is declared explicitly. Since `use-fcgi-app` is itself an
+# implicit declaration of the same filter, Lua-filtered backends emit only the
+# explicit declaration. This avoids duplicate-filter rejection on HAProxy 3.5.
 # ---------------------------------------------------------------------------
 
 
 def test_fcgi_app_with_resp_transform_emits_filter(db):
-    """A backend using use-fcgi-app with resp_transform rules emits
-    `filter lua.resp_transform`, preceded by an explicit `filter fcgi-app`
-    declaration so the config stays valid on HAProxy versions that enforce it."""
+    """An FCGI backend with resp_transform rules emits `filter lua.resp_transform`,
+    preceded by an explicit `filter fcgi-app` declaration. The explicit
+    declaration replaces `use-fcgi-app` so HAProxy 3.5 does not see duplicate
+    fcgi-app filters."""
     fcgi_app = make_fcgi_app(db, name="php-containers")
     backend = make_backend(db, name="be_fcgi_rt", fcgi_app_id=fcgi_app.id)
     make_server(db, backend.id)
@@ -288,7 +289,8 @@ def test_fcgi_app_with_resp_transform_emits_filter(db):
         replace_string="bar",
     )
     cfg = haproxy.generate_config(db, resp_transform_enabled_override=True)
-    assert "use-fcgi-app php-containers" in cfg
+    assert "use-fcgi-app php-containers" not in cfg
+    assert cfg.count("filter fcgi-app php-containers") == 1
     # The explicit fcgi-app filter declaration must come before the Lua filter
     fcgi_idx = cfg.index("filter fcgi-app php-containers")
     rt_idx = cfg.index("filter lua.resp_transform")
@@ -360,14 +362,16 @@ def test_fcgi_app_with_gzip_compression_still_works(db):
 
 def test_fcgi_app_with_brotli_compression_emits_filter(db):
     """Brotli compression (lua.compress) works on FCGI backends — an explicit
-    `filter fcgi-app` declaration is emitted before the Lua filter."""
+    `filter fcgi-app` declaration is emitted before the Lua filter, without a
+    redundant use-fcgi-app implicit declaration."""
     fcgi_app = make_fcgi_app(db, name="php-brotli")
     backend = make_backend(db, name="be_fcgi_brotli", fcgi_app_id=fcgi_app.id)
     backend.options = {"compression_algorithm": "brotli"}
     db.commit()
     make_server(db, backend.id)
     cfg = haproxy.generate_config(db, compression_enabled_override=True)
-    assert "use-fcgi-app php-brotli" in cfg
+    assert "use-fcgi-app php-brotli" not in cfg
+    assert cfg.count("filter fcgi-app php-brotli") == 1
     assert "filter lua.compress" in cfg
     fcgi_idx = cfg.index("filter fcgi-app php-brotli")
     comp_idx = cfg.index("filter lua.compress")

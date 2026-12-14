@@ -134,15 +134,16 @@ def test_img_2_webp_not_emitted_for_tcp_backend(db):
 
 
 def test_img_2_webp_emitted_for_fcgi_backend(db):
-    """FCGI backends emit the image conversion filter, preceded by an explicit
-    `filter fcgi-app` declaration (required before HAProxy 3.5)."""
+    """FCGI backends emit the image conversion filter, preceded by exactly one
+    explicit `filter fcgi-app` declaration (required before HAProxy 3.5)."""
     fcgi_app = make_fcgi_app(db)
     backend = make_backend(db, fcgi_app_id=fcgi_app.id)
     backend.options = {"img_2_webp_enabled": True}
     make_server(db, backend.id)
     cfg = haproxy.generate_config(db, img_2_webp_enabled_override=True)
     assert "filter lua.img_2_webp" in cfg
-    assert "filter fcgi-app" in cfg
+    assert cfg.count("filter fcgi-app") == 1
+    assert "use-fcgi-app" not in cfg
 
 
 def test_global_section_loads_module_when_enabled(db):

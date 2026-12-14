@@ -3720,7 +3720,15 @@ def generate_backend(
     rt_has_rules = effective_mode == "http" and (_rt_svc._matches_backend_any(db, backend) or _backend_has_beacon)
     rt_will_emit = rt_has_rules and resp_transform_enabled
 
-    if fcgi_app_name:
+    comp_lines = _emit_compression_filter(backend, compression_enabled) if effective_mode == "http" else []
+    ic_lines = _emit_img_2_webp_filter(backend, img_2_webp_enabled) if effective_mode == "http" else []
+    emits_lua_filter = rt_will_emit or any("filter lua." in l for l in comp_lines + ic_lines)
+    fcgi_needs_explicit_filter = bool(fcgi_app_name and emits_lua_filter)
+
+    # use-fcgi-app is itself an implicit fcgi-app filter declaration. When a
+    # Lua filter requires an explicit declaration, emit only the explicit one;
+    # having both can be rejected as duplicate fcgi-app filters by HAProxy 3.5.
+    if fcgi_app_name and not fcgi_needs_explicit_filter:
         lines.append(f"    use-fcgi-app {fcgi_app_name}")
 
     algorithm = _safe_token(backend.algorithm)
@@ -3951,16 +3959,13 @@ def generate_backend(
     # compression compresses the transformed output. Filter ordering:
     # cache → resp_transform → compression.
     #
-    # NOTE: when a backend uses use-fcgi-app and emits filters other than
-    # cache/native compression, HAProxy requires an explicit `filter fcgi-app`
-    # declaration (enforced by fcgi_flt_check before HAProxy 3.5; on 3.5+ the
-    # implicit declaration is sufficient, but emitting the explicit line keeps
-    # generated configs valid on all supported versions).
+    # NOTE: when an FCGI backend emits filters other than cache/native
+    # compression, HAProxy requires an explicit `filter fcgi-app` declaration
+    # on versions before 3.5. In that case the explicit declaration is the
+    # only one emitted (see above); use-fcgi-app would create a redundant
+    # implicit declaration of the same filter.
     if effective_mode == "http":
-        comp_lines = _emit_compression_filter(backend, compression_enabled)
-        ic_lines = _emit_img_2_webp_filter(backend, img_2_webp_enabled)
-        emits_lua_filter = rt_will_emit or any("filter lua." in l for l in comp_lines + ic_lines)
-        if fcgi_app_name and emits_lua_filter:
+        if fcgi_needs_explicit_filter:
             lines.append(f"    filter fcgi-app {fcgi_app_name}")
         # Response transform filter — replace/inject/mask response body content.
         # Uses the haproxy-resp-transform Rust Lua module (loaded globally when
