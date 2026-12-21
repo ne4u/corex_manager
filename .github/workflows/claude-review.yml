@@ -1,0 +1,50 @@
+name: Claude PR Review
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  id-token: write
+
+jobs:
+  claude-review:
+    if: >-
+      github.event.issue.pull_request &&
+      github.event.comment.user.login == 'ne4u' &&
+      contains(github.event.comment.body, 'claude review')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+      - uses: anthropics/claude-code-action@v1
+        with:
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          track_progress: true
+          prompt: |
+            Review PR #${{ github.event.issue.number }} in ${{ github.repository }} as a senior engineer on this codebase. Optimize for correctness, security, and risk—not comment volume. Zero comments is a valid outcome if the PR is solid. Post inline review comments on specific lines where possible, plus a concise summary.
+
+            Before judging lines, check:
+            - Intent: PR title, description, linked issue, and expected behavior.
+            - Context: surrounding modules, API contracts, auth/permissions, DB queries/migrations, tests, and repo instructions (e.g., AGENTS.md / CLAUDE.md).
+            - Existing threads: don't repeat resolved feedback.
+
+            Focus on:
+            1. Logic errors, edge cases, race conditions, and broken invariants.
+            2. Security flaws (auth bypass, injection, SSRF, secrets, unsafe deserialization).
+            3. Data integrity & migrations (backwards compatibility, locking, rollback safety).
+            4. Performance regressions (N+1 queries, unbounded loops/allocations).
+            5. Missing or brittle tests for the changed behavior.
+
+            Rules:
+            - Rank findings: [BLOCKER], [SHOULD FIX], [NIT]. List blockers first.
+            - Cite file:line, explain *why* it fails in practice, and give the smallest concrete fix.
+            - Skip formatting/style a linter or formatter already catches.
+            - If you lack context to verify a claim, say what you need instead of guessing.
+          claude_args: |
+            --permission-mode default
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Grep,Glob"
