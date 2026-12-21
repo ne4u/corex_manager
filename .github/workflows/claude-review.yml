@@ -45,3 +45,6 @@ jobs:
             - Cite file:line, explain *why* it fails in practice, and give the smallest concrete fix.
             - Skip formatting/style a linter or formatter already catches.
             - If you lack context to verify a claim, say what you need instead of guessing.
+          claude_args: |
+            --permission-mode default
+            --allowedTools "mcp__github_inline_comment__create_inline_comment,Bash(gh pr comment:*),Bash(gh pr diff:*),Bash(gh pr view:*),Read,Grep,Glob"
