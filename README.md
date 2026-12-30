@@ -1,5 +1,20 @@
 # coreX Platform
 
+> [!IMPORTANT]
+> **This project is retired and no longer maintained.** It has been replaced by
+> **[ne4u/corex-plat](https://github.com/ne4u/corex-plat)**, which is where all
+> development, fixes, and security updates now happen.
+>
+> - **New installations:** use [corex-plat](https://github.com/ne4u/corex-plat#quick-start-docker-compose),
+>   not the instructions below.
+> - **Existing installations:** corex-plat runs on Angie instead of HAProxy and
+>   uses a newer PostgreSQL version with a different data directory, so it does
+>   not pick up your existing database automatically. Back up your database and
+>   `.env` first, and do not run its installer over this installation expecting
+>   an in-place upgrade.
+>
+> The rest of this README is kept for reference.
+
 ![coreX Platform](corex.png)
 
 **Website: [www.corex.app](https://www.corex.app)**
